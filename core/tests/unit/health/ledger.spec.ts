@@ -40,6 +40,17 @@ describe('HealthLedger', () => {
 		expect(log.state('tenant/acme', 'runtime.crash_loop').quarantinedAt).toBe(1000);
 	});
 
+	it('keeps the first quarantine stamp, because the rollback dwell counts from it', () => {
+		let clock = 1000;
+		const log = ledger(() => clock);
+		for (let i = 0; i < QUARANTINE_STRIKES; i++) {
+			log.record(finding('runtime.crash_loop', 'tenant/acme', i));
+		}
+		clock = 5000;
+		log.record(finding('runtime.crash_loop', 'tenant/acme', 4));
+		expect(log.state('tenant/acme', 'runtime.crash_loop').quarantinedAt).toBe(1000);
+	});
+
 	it('clears the strikes when the scope recovers', () => {
 		const log = ledger();
 		log.record(finding('runtime.crash_loop', 'tenant/acme', 1));

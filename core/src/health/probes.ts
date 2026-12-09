@@ -598,26 +598,31 @@ export function detectAll(input: HealthInput): Finding[] {
 }
 
 /**
- * Detects, records what is new, and clears what has recovered.
+ * Detects, records what is new, advances what still stands, and clears what has recovered.
  *
- * Recording only the transitions is what keeps the file bounded without a retention policy doing
- * all the work: a disk that stays low produces one finding, not one per sweep. A code that was open
- * and is now absent is cleared, which is what lets the ladder's strike count fall back.
+ * A standing fault strikes once per sweep, so a critical one reaches the quarantine decision on its
+ * third sweep. Only its first sighting is a stored row: a disk that stays low produces one finding,
+ * not one per sweep, which is what keeps the file bounded. A code seen twice in one sweep counts
+ * once. A code that was open and is now absent is cleared, which lets the strike count fall back.
  */
 export function sweep(ledger: HealthLedger, input: HealthInput): Finding[] {
 	const found = detectAll(input);
-	const open = new Set(found.map((entry) => `${entry.scope}/${entry.code}`));
-	const already = new Set(
+	const open = new Map<string, Finding>();
+	for (const entry of found) {
+		const key = `${entry.scope}/${entry.code}`;
+		if (!open.has(key)) open.set(key, entry);
+	}
+	const standing = new Set(
 		ledger.all
 			.filter((entry) => ledger.state(entry.finding.scope, entry.finding.code).strikes > 0)
 			.map((entry) => `${entry.finding.scope}/${entry.finding.code}`)
 	);
 
-	for (const entry of found) {
-		if (already.has(`${entry.scope}/${entry.code}`)) continue;
-		ledger.record(entry);
+	for (const [key, entry] of open) {
+		if (standing.has(key)) ledger.strike(entry);
+		else ledger.record(entry);
 	}
-	for (const key of already) {
+	for (const key of standing) {
 		if (open.has(key)) continue;
 		const [scope, code] = [key.slice(0, key.indexOf('/')), key.slice(key.indexOf('/') + 1)];
 		ledger.recovered(scope as string, code as string);

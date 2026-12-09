@@ -3,6 +3,7 @@ import type { Context } from '../context';
 import {
 	newLadderState,
 	nextRung,
+	QUARANTINE_STRIKES,
 	recordFailure,
 	recordRecovery,
 	type LadderState,
@@ -44,7 +45,16 @@ interface RecoveryLine {
 	at: number;
 }
 
-type Line = (LedgerEntry & { kind?: 'found' }) | RecoveryLine;
+/** a standing fault's strike for one sweep; the stored row stays the first sighting */
+interface StruckLine {
+	kind: 'struck';
+	scope: string;
+	code: string;
+	rung: Rung | null;
+	at: number;
+}
+
+type Line = (LedgerEntry & { kind?: 'found' }) | RecoveryLine | StruckLine;
 
 /**
  * What was found, what was done about it, and how to undo it.
@@ -100,6 +110,14 @@ export class HealthLedger {
 				this.states.set(key, recordRecovery(this.state(line.scope, line.code)));
 				continue;
 			}
+			if ('kind' in line && line.kind === 'struck') {
+				const next = recordFailure(this.state(line.scope, line.code), line.at);
+				if (line.rung === 'quarantine' && next.quarantinedAt === null) {
+					next.quarantinedAt = line.at;
+				}
+				this.states.set(`${line.scope}/${line.code}`, next);
+				continue;
+			}
 			const entry = line as LedgerEntry;
 			if (entry.finding === undefined) continue;
 			this.entries.push(entry);
@@ -108,7 +126,9 @@ export class HealthLedger {
 				this.state(entry.finding.scope, entry.finding.code),
 				entry.finding.at
 			);
-			if (entry.rung === 'quarantine') next.quarantinedAt = entry.at;
+			if (entry.rung === 'quarantine' && next.quarantinedAt === null) {
+				next.quarantinedAt = entry.at;
+			}
 			this.states.set(key, next);
 		}
 	}
@@ -158,7 +178,9 @@ export class HealthLedger {
 		const key = `${found.scope}/${found.code}`;
 		const state = recordFailure(this.state(found.scope, found.code), found.at);
 		const decision = nextRung(found.severity, state, this.ctx.now(), options);
-		if (decision.rung === 'quarantine') state.quarantinedAt = this.ctx.now();
+		if (decision.rung === 'quarantine' && state.quarantinedAt === null) {
+			state.quarantinedAt = this.ctx.now();
+		}
 		this.states.set(key, state);
 		const entry: LedgerEntry = {
 			finding: found,
@@ -170,6 +192,33 @@ export class HealthLedger {
 		this.entries.push(entry);
 		this.append(entry);
 		return entry;
+	}
+
+	/**
+	 * Advances a standing finding by one sweep, without storing another row.
+	 *
+	 * Strikes up to the quarantine threshold are persisted as their own lines, because those are the
+	 * ones a restart has to replay to reach the quarantine decision. Past it the count stays in
+	 * memory: the file stops growing once the fault is quarantined, which is what a standing fault
+	 * would otherwise do at one line a sweep.
+	 */
+	strike(found: Finding): void {
+		const now = this.ctx.now();
+		const before = this.state(found.scope, found.code);
+		const state = recordFailure(before, found.at);
+		const decision = nextRung(found.severity, state, now);
+		if (decision.rung === 'quarantine' && state.quarantinedAt === null) {
+			state.quarantinedAt = now;
+		}
+		this.states.set(`${found.scope}/${found.code}`, state);
+		if (before.strikes >= QUARANTINE_STRIKES) return;
+		this.append({
+			kind: 'struck',
+			scope: found.scope,
+			code: found.code,
+			rung: decision.rung,
+			at: now
+		});
 	}
 
 	recovered(scope: string, code: string): void {

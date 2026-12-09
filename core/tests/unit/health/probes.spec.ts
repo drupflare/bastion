@@ -540,4 +540,113 @@ describe('a sweep against the ledger', () => {
 		sweep(held.ledger, input({ host: { oomKills: 2 } }));
 		expect(held.ledger.all).toHaveLength(2);
 	});
+
+	/** a fault that stands must reach the ladder's third strike; it used to freeze at one */
+	it('advances a standing critical fault once per sweep until it reaches quarantine', () => {
+		const held = ledger();
+		const broken = input({ audit: { chainOk: false } });
+		sweep(held.ledger, broken);
+		sweep(held.ledger, broken);
+		sweep(held.ledger, broken);
+		expect(held.ledger.state('audit', 'audit.chain_broken')).toMatchObject({
+			strikes: 3,
+			quarantinedAt: NOW
+		});
+	});
+
+	it('counts a fault seen twice in one sweep once', () => {
+		const held = ledger();
+		const doubled = input({
+			tenants: [
+				{ name: 'acme', sites: 1, quarantined: true },
+				{ name: 'acme', sites: 1, quarantined: true }
+			]
+		});
+		expect(detectAll(doubled)).toHaveLength(2);
+		sweep(held.ledger, doubled);
+		expect(held.ledger.state('acme', 'runtime.crash_loop').strikes).toBe(1);
+		expect(held.ledger.all).toHaveLength(1);
+	});
+
+	it('resets a standing fault once it clears, quarantine stamp included', () => {
+		const held = ledger();
+		const broken = input({ audit: { chainOk: false } });
+		sweep(held.ledger, broken);
+		sweep(held.ledger, broken);
+		sweep(held.ledger, broken);
+		sweep(held.ledger, input({ audit: { chainOk: true } }));
+		expect(held.ledger.state('audit', 'audit.chain_broken')).toMatchObject({
+			strikes: 0,
+			quarantinedAt: null
+		});
+		sweep(held.ledger, broken);
+		expect(held.ledger.state('audit', 'audit.chain_broken')).toMatchObject({
+			strikes: 1,
+			quarantinedAt: null
+		});
+	});
+
+	it('never quarantines a standing fault below critical, however long it stands', () => {
+		const held = ledger();
+		const oom = input({ host: { oomKills: 1 } });
+		for (let i = 0; i < 4; i++) sweep(held.ledger, oom);
+		expect(held.ledger.state('host', 'host.oom_kill')).toMatchObject({
+			strikes: 4,
+			quarantinedAt: null
+		});
+		expect(held.ledger.all.map((entry) => entry.rung)).not.toContain('quarantine');
+	});
+
+	it('keeps a standing fault at its strike count across a restart', () => {
+		const held = ledger();
+		const broken = input({ audit: { chainOk: false } });
+		for (let i = 0; i < 3; i++) sweep(held.ledger, broken);
+		const reopened = new HealthLedger(held.ctx, '/srv/state');
+		expect(reopened.state('audit', 'audit.chain_broken')).toMatchObject({
+			strikes: 3,
+			quarantinedAt: NOW
+		});
+	});
+
+	/** past the threshold the file stops growing; the count keeps climbing in memory */
+	it('stops writing a standing fault once it is quarantined, and keeps counting in memory', () => {
+		const held = ledger();
+		const path = '/srv/state/health/findings.jsonl';
+		const broken = input({ audit: { chainOk: false } });
+		const read = () =>
+			held.ctx.files
+				.readText(path)
+				.split('\n')
+				.filter((raw) => raw !== '')
+				.map((raw) => JSON.parse(raw) as { kind?: string });
+		for (let i = 0; i < 5; i++) sweep(held.ledger, broken);
+		const settled = read().length;
+		for (let i = 0; i < 45; i++) sweep(held.ledger, broken);
+		const lines = read();
+		expect(lines).toHaveLength(settled);
+		expect(lines.filter((line) => line.kind === undefined)).toHaveLength(1);
+		expect(lines.filter((line) => line.kind === 'struck').length).toBeLessThanOrEqual(3);
+		expect(lines.length).toBeLessThanOrEqual(5);
+		expect(held.ledger.state('audit', 'audit.chain_broken')).toMatchObject({
+			strikes: 50,
+			quarantinedAt: NOW
+		});
+	});
+
+	it('resumes a standing fault at its persisted strikes after a restart, and quarantines on the next sweep', () => {
+		const held = ledger();
+		const broken = input({ audit: { chainOk: false } });
+		sweep(held.ledger, broken);
+		sweep(held.ledger, broken);
+		const reopened = new HealthLedger(held.ctx, '/srv/state');
+		expect(reopened.state('audit', 'audit.chain_broken')).toMatchObject({
+			strikes: 2,
+			quarantinedAt: null
+		});
+		sweep(reopened, broken);
+		expect(reopened.state('audit', 'audit.chain_broken')).toMatchObject({
+			strikes: 3,
+			quarantinedAt: NOW
+		});
+	});
 });
