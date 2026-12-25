@@ -1,8 +1,154 @@
-import type { Context, Version } from '@drupflare/bastion';
-import { BastionError, VersionStore, pickVersion, pullBundle } from '@drupflare/bastion';
+import type { BastionConfig, BuiltProject, Context, Version } from '@drupflare/bastion';
+import {
+	BastionError,
+	VersionStore,
+	buildProject,
+	installAssets,
+	pickVersion,
+	pullBundle,
+	tenantAssets,
+	verifyAssets,
+	versionId,
+	writeConfig
+} from '@drupflare/bastion';
 import { downloadOptions } from '../download';
 import { kv, table } from '../format';
-import { emit, load, type Globals, type Loaded } from '../state';
+import { emit, load, writePath, type Globals, type Loaded } from '../state';
+
+// #region a site from a worker project
+
+/** builds `source` when it is a worker project with its own `wrangler.jsonc`; null otherwise */
+export async function projectFor(
+	ctx: Context,
+	loaded: Loaded,
+	host: string,
+	source: string
+): Promise<BuiltProject | null> {
+	const home = `${loaded.state}/bundles/${host}`;
+	const at = source.startsWith('/') ? source : `${ctx.cwd}/${source.replace(/^\.\//, '')}`;
+	const built = await buildProject(ctx, at, `${home}/building`);
+	if (built !== null) {
+		// kept under its content address, so an earlier version's files are never written over
+		const root = `${home}/${versionId(versionPayload(ctx, at, built))}`;
+		if (ctx.files.exists(root)) ctx.files.removeTree(built.root);
+		else ctx.files.rename(built.root, root);
+		built.root = root;
+	}
+	for (const finding of built?.refused ?? []) {
+		ctx.io.err(`not carried: ${finding.name} (${finding.type}) -- ${finding.reason}`);
+	}
+	if (built !== null && built.crons.length > 0) {
+		ctx.io.err(
+			`not scheduled: ${built.crons.join(', ')} -- bastion has no cron scheduler, so these never fire`
+		);
+	}
+	return built;
+}
+
+/** the bytes a version is addressed by: the archive, or every file of a project directory */
+export function versionPayload(ctx: Context, source: string, built: BuiltProject | null) {
+	if (built === null || !ctx.files.isDirectory(source)) return ctx.files.readBytes(source);
+	const names = ctx.files
+		.readDir(built.root)
+		.filter((entry) => !entry.directory)
+		.map((entry) => entry.name);
+	const files = [...names, ...built.assets.map((asset) => `assets/${asset}`)].sort();
+	return new Uint8Array(
+		Buffer.concat(
+			files.flatMap((name) => [
+				Buffer.from(`${name}\0`),
+				ctx.files.readBytes(`${built.root}/${name}`)
+			])
+		)
+	);
+}
+
+/** what a version needs to be served again after a rollback */
+export function annotationsFor(bundle: string, built: BuiltProject | null): Record<string, string> {
+	if (built === null) return { bundle };
+	return { bundle, worker: JSON.stringify(built.worker), vars: JSON.stringify(built.vars) };
+}
+
+/**
+ * Makes a version the one the site runs: its bundle, bindings and assets.
+ *
+ * The runtime reads the site's config and never the version store, so recording a deployment alone
+ * changed nothing that was served. A tenant has one assets folder and its first site owns it.
+ */
+export function activate(
+	ctx: Context,
+	globals: Globals,
+	loaded: Loaded,
+	host: string,
+	version: Version
+): void {
+	const { bundle, worker, vars } = version.annotations;
+	if (bundle === undefined || !ctx.files.exists(bundle)) return;
+	const tenant = loaded.config.tenants.find((t) => t.sites.some((s) => s.host === host));
+	if (tenant === undefined) return;
+
+	const config: BastionConfig = {
+		...loaded.config,
+		tenants: loaded.config.tenants.map((entry) => ({
+			...entry,
+			sites: entry.sites.map((site) =>
+				site.host !== host
+					? site
+					: {
+							...site,
+							bundle,
+							...(worker === undefined
+								? {}
+								: {
+										worker: JSON.parse(worker),
+										// what the operator set stays; what the manifest says wins
+										bindings: {
+											...site.bindings,
+											...JSON.parse(vars ?? '{}')
+										}
+									})
+						}
+			)
+		}))
+	};
+
+	const owns = tenant.sites[0]?.host === host;
+	const install =
+		worker !== undefined && owns && ctx.files.isDirectory(`${bundle}/assets`)
+			? installAssets(
+					ctx,
+					`${bundle}/assets`,
+					tenantAssets(loaded.state, tenant.name),
+					verifyAssets(ctx, bundle) ?? []
+				)
+			: null;
+	try {
+		writeConfig(ctx, writePath(ctx, globals, loaded), config);
+		install?.commit();
+	} catch (error) {
+		install?.rollback();
+		throw error;
+	}
+}
+
+/** adds the version, deploys it and activates it against the config as it is now */
+export function recordVersion(
+	ctx: Context,
+	globals: Globals,
+	host: string,
+	source: string,
+	built: BuiltProject
+): void {
+	const loaded = load(ctx, globals);
+	const versions = store(ctx, loaded);
+	const payload = versionPayload(ctx, source, built);
+	const annotations = annotationsFor(built.root, built);
+	const version = versions.add(host, payload, 'operator', ctx.now(), annotations);
+	versions.deploy(host, version.id, 'operator', ctx.now());
+	activate(ctx, globals, loaded, host, version);
+}
+
+// #endregion
 
 /** one store per state directory, so two processes see the same versions */
 function store(ctx: Context, loaded: Loaded): VersionStore {
@@ -37,14 +183,22 @@ export async function runDeploy(
 		dest: `${loaded.state}/bundles/${host}`,
 		...downloadOptions(globals)
 	});
-	const bundle = pulled.path;
-	if (!ctx.files.exists(bundle)) {
-		throw new BastionError('usage', `${bundle} is not there`);
+	if (!ctx.files.exists(pulled.path)) {
+		throw new BastionError('usage', `${pulled.path} is not there`);
 	}
-	const payload = ctx.files.readBytes(bundle);
+	const built = await projectFor(ctx, loaded, host, pulled.path);
+	const bundle = built?.root ?? pulled.path;
+	const payload = versionPayload(ctx, pulled.path, built);
 	const versions = store(ctx, loaded);
-	const version = versions.add(host, payload, 'operator', ctx.now(), { bundle });
+	const version = versions.add(
+		host,
+		payload,
+		'operator',
+		ctx.now(),
+		annotationsFor(bundle, built)
+	);
 	const deployment = versions.deploy(host, version.id, 'operator', ctx.now());
+	activate(ctx, globals, loaded, host, version);
 	emit(ctx, globals, { version, deployment }, () =>
 		kv([
 			['deployed', host],
@@ -162,6 +316,7 @@ export function runVersionPin(ctx: Context, globals: Globals, host: string, id: 
 	siteOrRefuse(loaded, host);
 	const versions = store(ctx, loaded);
 	const deployment = versions.deploy(host, id, 'operator', ctx.now());
+	activate(ctx, globals, loaded, host, versions.get(host, id) as Version);
 	emit(ctx, globals, deployment, () =>
 		kv([
 			['pinned', host],
@@ -209,6 +364,7 @@ export function runRollback(ctx: Context, globals: Globals & { to?: string }, ho
 		ctx.now(),
 		...(globals.to === undefined ? [] : [globals.to])
 	);
+	activate(ctx, globals, loaded, host, versions.get(host, deployment.current) as Version);
 	emit(ctx, globals, deployment, () =>
 		kv([
 			['rolled back', host],

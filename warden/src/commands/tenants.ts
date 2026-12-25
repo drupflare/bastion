@@ -30,6 +30,7 @@ import {
 import { downloadOptions } from '../download';
 import { kv, sizeOrRefuse, table, yesNo } from '../format';
 import { backupOptions, emit, load, writePath, type Globals, type Loaded } from '../state';
+import { projectFor, recordVersion } from './delivery';
 
 function write(ctx: Context, globals: Globals, loaded: Loaded, config: BastionConfig): string {
 	return writeConfig(ctx, writePath(ctx, globals, loaded), config);
@@ -227,12 +228,18 @@ export async function runSiteAdd(
 				});
 	if (pulled?.digest != null) ctx.io.err(`downloaded ${pulled.path} (sha256:${pulled.digest})`);
 
+	// a worker project states its own entry, bindings, vars and assets
+	const built =
+		pulled === null || plan !== null ? null : await projectFor(ctx, loaded, host, pulled.path);
+	const bindings = { ...built?.vars, ...vars };
+	const proved = built === null ? probe : globals.probe;
 	const site: SiteConfig = {
 		host,
-		bundle: pulled?.path ?? sibling?.bundle ?? './payload.tar.gz',
-		...(probe === undefined ? {} : { probe }),
+		bundle: built?.root ?? pulled?.path ?? sibling?.bundle ?? './payload.tar.gz',
+		...(proved === undefined ? {} : { probe: proved }),
 		...(plan === null ? {} : { worker: plan.worker }),
-		...(vars === null || Object.keys(vars).length === 0 ? {} : { bindings: vars })
+		...(built === null ? {} : { worker: built.worker }),
+		...(Object.keys(bindings).length === 0 ? {} : { bindings })
 	};
 	const config = {
 		...loaded.config,
@@ -252,6 +259,11 @@ export async function runSiteAdd(
 		ctx.io.err(
 			`not scheduled: ${plan.crons.join(', ')} -- bastion has no cron scheduler, so these never fire`
 		);
+	}
+
+	// places the assets and records the first version, so there is one to roll back to
+	if (built !== null && pulled !== null) {
+		recordVersion(ctx, globals, host, pulled.path, built);
 	}
 
 	emit(

@@ -379,6 +379,68 @@ describe('delivery', () => {
 		expect(await run(third.ctx, ['versions', 'diff', 'www.example.edu', id, id])).toBe(EXIT.OK);
 	});
 
+	/** the runtime reads the config and never the version store */
+	it('serves what was deployed, and what a rollback goes back to', async () => {
+		const project = (tag: string) => ({
+			[`/srv/${tag}/wrangler.jsonc`]: JSON.stringify({
+				main: 'index.js',
+				vars: { TAG: tag },
+				assets: { directory: 'public' }
+			}),
+			[`/srv/${tag}/index.js`]: `export default "${tag}"`,
+			[`/srv/${tag}/public/page.css`]: `/* ${tag} */`
+		});
+		const { ctx, files } = harness({ ...project('one'), ...project('two') });
+		const config = () => files.readText('/srv/bastion.yml');
+		const served = () => files.readText('/var/lib/bastion/tenants/acme/assets/page.css');
+
+		expect(await run(ctx, ['deploy', 'www.example.edu', '/srv/one'])).toBe(EXIT.OK);
+		expect(config()).toContain('TAG: one');
+		expect(served()).toContain('one');
+
+		const second = withDisk(files);
+		expect(await run(second.ctx, ['deploy', 'www.example.edu', '/srv/two'])).toBe(EXIT.OK);
+		expect(config()).toContain('TAG: two');
+		expect(served()).toContain('two');
+
+		const third = withDisk(files);
+		expect(await run(third.ctx, ['rollback', 'www.example.edu'])).toBe(EXIT.OK);
+		expect(config()).toContain('TAG: one');
+		expect(served()).toContain('one');
+	});
+
+	it('adds a site straight from a worker project', async () => {
+		const { ctx, files } = harness({
+			'/srv/app/wrangler.jsonc': JSON.stringify({ main: 'index.js', vars: { A: 'b' } }),
+			'/srv/app/index.js': 'export default {}'
+		});
+		const code = await run(ctx, [
+			'site',
+			'add',
+			'new.example.edu',
+			'--tenant',
+			'acme',
+			'--bundle',
+			'/srv/app'
+		]);
+
+		expect(code).toBe(EXIT.OK);
+		expect(files.readText('/srv/bastion.yml')).toContain('new.example.edu');
+		expect(files.readText('/srv/bastion.yml')).toContain('A: b');
+	});
+
+	it('exits 0 on reload --if-running with nothing running', async () => {
+		const { ctx } = harness();
+		expect(await run(ctx, ['reload'])).toBe(EXIT.USAGE);
+		expect(await run(ctx, ['reload', '--if-running'])).toBe(EXIT.OK);
+	});
+
+	it('sets one field of a list entry without turning the list into an object', async () => {
+		const { ctx, files } = harness();
+		expect(await run(ctx, ['config', 'set', 'tenants.0.limits.maxSites', '7'])).toBe(EXIT.OK);
+		expect(files.readText('/srv/bastion.yml')).toContain('maxSites: 7');
+	});
+
 	it('refuses a rollout naming no version rather than guessing one', async () => {
 		const { ctx } = harness(withBundle);
 		await run(ctx, ['deploy', 'www.example.edu', '/srv/payload.tar.gz']);
