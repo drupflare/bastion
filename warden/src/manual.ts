@@ -150,20 +150,16 @@ Check it landed:
 
 A site is one hostname. You need two things: the hostname, and the bundle that serves it.
 
-The hostname is yours, and DNS for it has to point at this machine. The bundle is a directory or
-a tarball of JavaScript modules; for drupflare that is the release payload.
+The hostname is yours, and DNS for it has to point at this machine. The bundle is a Worker
+project, a directory or a \`.tar.gz\` holding a \`wrangler.jsonc\`:
 
-    bastion site add www.example.edu --tenant acme --bundle ./payload.tar.gz
+    bastion site add www.example.edu --tenant acme --bundle ./my-worker
 
-Substitute \`www.example.edu\` for your own hostname and \`./payload.tar.gz\` for wherever your
-bundle actually is. If you are deploying an ordinary Worker rather than drupflare, see
-\`bastion manual sites\` for the \`worker\` block, or let bastion read the Worker's own manifest:
+Substitute \`www.example.edu\` for your own hostname and \`./my-worker\` for your project. The entry
+module, bindings, vars and assets all come from \`wrangler.jsonc\`. To see which bindings bastion
+will carry before you commit:
 
     bastion site template ./my-worker
-    bastion site add api.example.edu --tenant acme --template ./my-worker
-
-\`site template\` changes nothing. It reads the Worker's \`wrangler.jsonc\` and tells you which of
-its bindings bastion will carry and which it will not, which is worth doing before you commit.
 
 ### 5. Start It
 
@@ -444,8 +440,30 @@ rather than a cached answer. The header it reads comes from the site's \`probe\`
 with no profile is answered on status alone, because a worker that is not a CMS sets no boot
 header and demanding one would fail a site that is serving.
 
-A site declares what its bundle exports and what it expects to be bound. Leaving the \`worker\`
-block out gives the drupflare shape, which is what every site carried before the block existed.
+### A Worker Project
+
+\`site add --bundle\` and \`deploy\` take any Worker that has a \`wrangler.jsonc\` or \`wrangler.json\`:
+a directory, or a \`.tar.gz\` of one. bastion reads from it:
+
+- \`main\`, the entry module. A project with a \`package.json\`, or a TypeScript entry, is built with
+  \`wrangler deploy --dry-run\`, using the project's own wrangler when it has one. A folder of built
+  modules is used as it stands, and needs no wrangler on the box.
+- \`vars\`, bound as text. Numbers and booleans become their text; an object is refused by name.
+- the bindings, each carried or refused by name.
+- \`assets.directory\`, placed in the tenant's assets folder. \`.assetsignore\` applies, and it,
+  \`_headers\` and \`_redirects\` are never published. A project with assets and no \`main\` is a
+  static site, and gets an entry that serves them.
+- \`.wrangler/deploy/config.json\`, followed when a framework's build writes one, as Nuxt's does.
+
+Each \`deploy\` is a version. \`rollback\` and \`versions pin\` put back that version's code, bindings
+and assets. A tenant has one assets folder, which its first site owns.
+
+Secrets are not in \`wrangler.jsonc\`. Set them with \`bastion secrets set <name> --tenant <tenant>\`.
+
+### A Plain Bundle
+
+A bundle of modules with no manifest declares what it exports and expects in the site's \`worker\`
+block. Leaving the block out gives the drupflare shape.
 
     sites:
       - host: api.example.edu
@@ -514,10 +532,10 @@ rather than a typo.
 
 A site that declares no \`worker\` block gets the drupflare shape: the Durable Object class
 \`SitePhpDurableObject\` bound as \`SITE\`, static files bound as \`ASSETS\`, and the two KV
-namespaces \`CONFIG_KV\` and \`PAGE_KV\`. That is the release artifact from
-\`github.com/drupflare/worker\`, which carries Drupal and its PHP interpreter compiled to
-WebAssembly, the modules and themes, a per-file pack of core under \`assets/drupal-pf/\`, and a
-\`manifest.json\` listing every file with its sha256.
+namespaces \`CONFIG_KV\` and \`PAGE_KV\`. That is the shape of the box bundle
+\`github.com/drupflare/worker\` builds (\`drupflare-box-bundle-<version>.tar.gz\`). The release's
+\`drupflare-worker-<version>.tar.gz\` is a build input with no JavaScript in it, and cannot be
+served.
 
     bastion site add www.example.edu --tenant acme --bundle ./payload.tar.gz --probe drupflare
 
