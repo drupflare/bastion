@@ -392,6 +392,7 @@ export {
 	type AssetInstall,
 	type PreparedBundle
 } from './deploy/bundle';
+export { buildProject, projectManifest, type BuiltProject } from './deploy/project';
 export {
 	MAX_BUNDLE_BYTES,
 	MAX_HOPS,
