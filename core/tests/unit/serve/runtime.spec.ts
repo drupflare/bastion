@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { memoryAdapters } from '../../../src/adapters/build';
 import { defaultConfig } from '../../../src/config/defaults';
+import { writeConfig } from '../../../src/config/file';
 import type { BastionConfig, SiteConfig } from '../../../src/config/types';
 import { defaultContext } from '../../../src/context';
 import { recordingListenerHost } from '../../../src/front/listener';
@@ -518,6 +519,34 @@ describe('Runtime.serve', () => {
 		);
 		expect(response.status).toBe(200);
 		expect(seen[0]?.headers.get('cf-connecting-ip')).toBe('203.0.113.7');
+	});
+
+	it('routes a site added to a running box once it reloads', async () => {
+		const h = harness({ tenants: [{ name: 'acme', sites: [] }] });
+		writeConfig(h.ctx, '/etc/bastion.yml', h.config);
+		h.files.writeText(`${BUNDLE}/index.js`, 'export default {}');
+		const runtime = new Runtime(h.ctx, {
+			config: h.config,
+			configPath: '/etc/bastion.yml',
+			host: h.host,
+			upstream: h.upstream,
+			binary: '/usr/local/bin/workerd',
+			adapters: memoryAdapters,
+			platform: 'linux'
+		});
+		const visit = () =>
+			runtime.serve(
+				new Request('https://new.example.edu/', { headers: { host: 'new.example.edu' } }),
+				'203.0.113.7'
+			);
+		expect((await visit()).status).toBe(404);
+
+		writeConfig(h.ctx, '/etc/bastion.yml', {
+			...h.config,
+			tenants: [{ name: 'acme', sites: [{ host: 'new.example.edu', bundle: BUNDLE }] }]
+		});
+		await runtime.reload();
+		expect((await visit()).status).toBe(200);
 	});
 
 	it('404s an unknown host without reaching a tenant', async () => {
@@ -1196,6 +1225,22 @@ describe('Runtime suspension', () => {
 		expect(again.stopped).toEqual([]);
 		expect(again.swapped).toEqual([]);
 		expect(spawns()).toBe(before);
+	});
+
+	it('keeps the replacement pid file when the process it replaced exits late', async () => {
+		const { h, runtime } = suspendable();
+		const exits: ((code: number) => void)[] = [];
+		const spawn = h.runner.spawn;
+		h.runner.spawn = (command, args, options) => ({
+			...spawn(command, args, options),
+			exited: new Promise<number>((resolve) => exits.push(resolve))
+		});
+		await runtime.up();
+		await runtime.swapTenant('acme');
+
+		exits[0]!(0);
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		expect(h.files.exists(`${STATE}/tenants/acme/workerd.pid`)).toBe(true);
 	});
 
 	it('starts the tenant again when it is resumed', async () => {

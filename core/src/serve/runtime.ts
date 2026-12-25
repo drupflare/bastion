@@ -27,7 +27,7 @@ import { buildFront, listenerSpec } from '../front/door';
 import { handleRequest, type FrontDeps } from '../front/handler';
 import type { Listener, ListenerHost, TlsMaterial } from '../front/listener';
 import { swapListener } from '../front/listener';
-import type { Route } from '../front/router';
+import { routeTable, type Route } from '../front/router';
 import { TENANT_SOCKET } from '../front/upstream';
 import { HealthLedger } from '../health/ledger';
 import { sweep, type HealthInput } from '../health/probes';
@@ -704,7 +704,11 @@ export class Runtime {
 			if (state === 'quarantined') {
 				this.ctx.io.err(`tenant ${tenant} is quarantined; run \`bastion repair\``);
 			}
-			this.ctx.files.remove(`${paths.state}/${RUNTIME_PIDFILE}`);
+			// a swap starts the replacement before this process exits, and the file is then its
+			const held = this.supervisors.get(tenant);
+			if (held === undefined || held === supervisor) {
+				this.ctx.files.remove(`${paths.state}/${RUNTIME_PIDFILE}`);
+			}
 		});
 		await this.started(supervisor);
 		return supervisor;
@@ -1290,6 +1294,9 @@ export class Runtime {
 		try {
 			const loaded = loadConfig(this.ctx, { path: this.options.configPath });
 			this.options = { ...this.options, config: loaded.config };
+			// a site added to a running box is otherwise unknown to the front door until a restart
+			if (this.front !== null)
+				this.front = { ...this.front, table: routeTable(loaded.config) };
 		} catch (error) {
 			this.ctx.io.err(
 				`the configuration did not load, so nothing changed: ` +
