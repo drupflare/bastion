@@ -38,7 +38,7 @@ import { backupOptions, emit, load, writePath, type Globals } from '../state';
  */
 export async function runReload(
 	ctx: Context,
-	globals: Globals & { check?: boolean }
+	globals: Globals & { check?: boolean; ifRunning?: boolean }
 ): Promise<number> {
 	const loaded = load(ctx, globals);
 	const changed: string[] = [];
@@ -128,6 +128,11 @@ export async function runReload(
 
 	const pidfile = `${loaded.state}/bastion.pid`;
 	if (!ctx.files.exists(pidfile)) {
+		// the next start reads the config as it now stands, so nothing is left undone
+		if (globals.ifRunning === true) {
+			report([]);
+			return 0;
+		}
 		throw new BastionError('usage', 'bastion is not running, so there is nothing to reload', {
 			next: 'bastion up'
 		});

@@ -68,9 +68,10 @@ Documented in `bastion manual running`.
 
 swap the tenants whose configuration changed, leaving the rest resident
 
-| flag      | meaning                                       |
-| --------- | --------------------------------------------- |
-| `--check` | report what is out of date and change nothing |
+| flag           | meaning                                                           |
+| -------------- | ----------------------------------------------------------------- |
+| `--check`      | report what is out of date and change nothing                     |
+| `--if-running` | exit 0 when bastion is not running, so a script can always reload |
 
 Documented in `bastion manual running`.
 

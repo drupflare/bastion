@@ -97,6 +97,10 @@ export const COMMANDS: CommandSpec[] = [
 			{
 				flags: '--check',
 				description: 'report what is out of date and change nothing'
+			},
+			{
+				flags: '--if-running',
+				description: 'exit 0 when bastion is not running, so a script can always reload'
 			}
 		],
 		exits: [FINDING_EXIT],

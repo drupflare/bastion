@@ -118,11 +118,13 @@ export function coerce(raw: string): unknown {
 function withValue(config: unknown, key: string, value: unknown): unknown {
 	const [head, ...rest] = key.split('.');
 	if (head === undefined) return value;
-	const base = (config ?? {}) as Record<string, unknown>;
-	return {
-		...base,
-		[head]: rest.length === 0 ? value : withValue(base[head], rest.join('.'), value)
-	};
+	// a list is copied as a list; spreading one into an object made every indexed set invalid
+	const base = (Array.isArray(config) ? [...config] : { ...(config as object) }) as Record<
+		string,
+		unknown
+	>;
+	base[head] = rest.length === 0 ? value : withValue(base[head], rest.join('.'), value);
+	return base;
 }
 
 /** writes through the same validator the dashboard uses, so the two cannot disagree */
