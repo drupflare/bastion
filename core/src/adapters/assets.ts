@@ -46,12 +46,13 @@ export const CONTENT_TYPES: Record<string, string> = {
  * bare disk service has no opinion about what it holds. These patterns are the floor under the
  * per-profile ignore list, so a missing or malformed ignore file cannot open them.
  */
-export const NEVER_SERVED = [
+export const SECRET_FILES = [
 	/(^|\/)\.[^/]+$/, // dotfiles
 	/\.sqlite(-wal|-shm|-journal)?$/i,
-	/\.(db|sql|pem|key|p12|pfx|env)$/i,
-	/(^|\/)(node_modules|vendor)\//
+	/\.(db|sql|pem|key|p12|pfx|env)$/i
 ];
+
+export const NEVER_SERVED = [...SECRET_FILES, /(^|\/)(node_modules|vendor)\//];
 
 export type AssetProfile = ProbeProfile;
 
@@ -73,6 +74,8 @@ export function compileIgnore(contents: string): IgnoreRule[] {
 		.map((raw) => {
 			const negate = raw.startsWith('!');
 			const line = negate ? raw.slice(1) : raw;
+			// as in a gitignore, a name with no slash before its end matches at any depth
+			const depth = line.replace(/\/$/, '').includes('/') ? '' : '(?:.*/)?';
 			const anchored = line.startsWith('/') ? line.slice(1) : line;
 			const escaped = anchored
 				.replace(/[.+^${}()|[\]\\]/g, '\\$&')
@@ -80,7 +83,7 @@ export function compileIgnore(contents: string): IgnoreRule[] {
 				.replace(/\*/g, '[^/]*')
 				.replace(/\u0000/g, '.*');
 			const suffix = line.endsWith('/') ? '.*' : '(/.*)?';
-			return { pattern: new RegExp(`^/?${escaped}${suffix}$`), negate };
+			return { pattern: new RegExp(`^/?${depth}${escaped}${suffix}$`), negate };
 		});
 }
 
@@ -115,18 +118,32 @@ export function assetResolver(
 	const ignorePath = `${base}/${profile.ignoreFile}`;
 	const ignore = files.exists(ignorePath) ? compileIgnore(files.readText(ignorePath)) : [];
 
-	return async (path: string) => {
-		const clean = normalize(path);
+	const read = (clean: string) => {
 		if (NEVER_SERVED.some((p) => p.test(clean))) return null;
 		if (isIgnored(ignore, clean)) return null;
 
 		const full = resolve(base, `.${clean.startsWith('/') ? clean : `/${clean}`}`);
 		if (full !== base && !full.startsWith(`${base}/`)) return null;
-		if (!files.exists(full)) return null;
+		if (!files.exists(full) || files.isDirectory(full)) return null;
 
 		const contentType = CONTENT_TYPES[extname(full).toLowerCase()];
 		// an unknown extension is not servable; guessing is how a database becomes a download
 		if (contentType === undefined) return null;
 		return { bytes: files.readBytes(full), contentType };
+	};
+
+	return async (path: string) => {
+		const clean = normalize(path);
+		// the pages Cloudflare's default html handling serves for a path with no file of its own
+		const candidates = clean.endsWith('/')
+			? [`${clean}index.html`]
+			: extname(clean) === ''
+				? [`${clean}.html`, `${clean}/index.html`]
+				: [clean];
+		for (const candidate of candidates) {
+			const found = read(candidate);
+			if (found !== null) return found;
+		}
+		return null;
 	};
 }

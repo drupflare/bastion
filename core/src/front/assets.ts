@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { SECRET_FILES } from '../adapters/assets';
 import type { Context } from '../context';
 
 const TYPES: Record<string, string> = {
@@ -56,7 +57,8 @@ function fileFor(dir: string, pathname: string): string | null {
 export function assetResponse(ctx: Context, dir: string, request: Request): Response | null {
 	if (request.method !== 'GET' && request.method !== 'HEAD') return null;
 	const file = fileFor(dir, new URL(request.url).pathname);
-	if (file === null || !ctx.files.exists(file) || ctx.files.isDirectory(file)) return null;
+	if (file === null || SECRET_FILES.some((pattern) => pattern.test(file))) return null;
+	if (!ctx.files.exists(file) || ctx.files.isDirectory(file)) return null;
 	const bytes = ctx.files.readBytes(file);
 	const etag = `"${createHash('sha256').update(bytes).digest('hex').slice(0, 32)}"`;
 	const headers = new Headers({

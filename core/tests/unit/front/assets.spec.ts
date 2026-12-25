@@ -68,6 +68,13 @@ describe('assetResponse', () => {
 		).toBeNull();
 	});
 
+	it('keeps a database, a key and a dotfile back, and serves a vendor library', () => {
+		const held = ['drupal/site.sqlite', 'tls.key', '.env', 'core/assets/vendor/jquery.js'];
+		const tree = ctxWith(Object.fromEntries(held.map((path) => [`${DIR}/${path}`, 'x'])));
+		const served = held.filter((path) => assetResponse(tree, DIR, get(`/${path}`)) !== null);
+		expect(served).toEqual(['core/assets/vendor/jquery.js']);
+	});
+
 	it('never leaves the folder', () => {
 		for (const path of [
 			'/../secret.txt',
