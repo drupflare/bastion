@@ -255,12 +255,6 @@ export async function runSiteAdd(
 	for (const finding of dropped) {
 		ctx.io.err(`not carried: ${finding.name} (${finding.type}) -- ${finding.reason}`);
 	}
-	if (plan !== null && plan.crons.length > 0) {
-		ctx.io.err(
-			`not scheduled: ${plan.crons.join(', ')} -- bastion has no cron scheduler, so these never fire`
-		);
-	}
-
 	// places the assets and records the first version, so there is one to roll back to
 	if (built !== null && pulled !== null) {
 		recordVersion(ctx, globals, host, pulled.path, built);

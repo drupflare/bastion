@@ -532,12 +532,12 @@ export const COMMANDS: CommandSpec[] = [
 	{
 		group: 'delivery',
 		name: 'rollout',
-		description: 'send a share of traffic to a version',
+		description: 'move all traffic to a version',
 		manual: 'deploying',
 		args: [{ name: 'host', required: true, description: 'the hostname' }],
 		options: [
 			{ flags: '--to <id>', description: 'the version to send traffic to' },
-			{ flags: '--percent <n>', description: 'the share, 0 to 100' }
+			{ flags: '--percent <n>', description: '100 (the default), or 0 to clear a split' }
 		],
 		surface: '/tenants'
 	},

@@ -24,7 +24,7 @@ import {
 	pullBundle,
 	readHost,
 	sha256Of,
-	tenantAssets
+	siteDir
 } from '@drupflare/bastion';
 import { hostname } from 'node:os';
 import { setTenantSuspended } from './commands/manage';
@@ -308,16 +308,19 @@ export function fleetExecutors(ctx: Context, globals: Globals, runtime?: Runtime
 					if (error instanceof BastionError) return { ok: false, code: error.code };
 					throw error;
 				}
-				// the runtime serves one site per tenant out of one assets folder, so a tenant that
-				// already holds a site keeps its own files
-				const holds = chosen.sites;
 				let install: AssetInstall | null = null;
 				try {
-					if (prepared.assets !== null && holds.length === 0) {
+					if (prepared.assets !== null) {
+						const dir = siteDir(
+							ctx.files,
+							`${loaded.config.state}/tenants/${tenant}`,
+							chosen,
+							host
+						);
 						install = installAssets(
 							ctx,
 							prepared.assets.dir,
-							tenantAssets(loaded.config.state, tenant),
+							`${dir}/assets`,
 							prepared.assets.files
 						);
 					}

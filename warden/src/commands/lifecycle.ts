@@ -27,13 +27,16 @@ import { COMMANDS, GLOBAL_OPTIONS, type CommandSpec } from '../registry';
 import { emit, load, type Globals } from '../state';
 
 /**
- * How long `up` waits before believing the child is running.
+ * How long `up` waits for the child to say its tenants and listeners are up.
  *
- * Long enough for a configuration error to surface, short enough that a healthy start is not a
- * noticeable pause. A preflight refusal, a bundle that is not there and an unparseable capnp all
- * land well inside it.
+ * It used to believe a child still alive after 1.5s, so a start that died on the second tenant was
+ * reported as running.
  */
-const STARTUP_GRACE_MS = 1500;
+const STARTUP_TIMEOUT_MS = 120_000;
+const STARTUP_POLL_MS = 50;
+
+/** written by `serve` once it is serving, naming its pid and what did not start */
+const READY_FILE = 'bastion.ready';
 
 /**
  * How much of the log a failed start puts back on the terminal.
@@ -171,7 +174,7 @@ export function buildRuntime(ctx: Context, globals: Globals & { mode?: string })
 	const runtime = new Runtime(ctx, {
 		config,
 		host: bunListenerHost(),
-		upstream: unixUpstream(ctx, socketPaths(loaded.state)),
+		upstream: unixUpstream(ctx, socketPaths(loaded.state, ctx.files)),
 		acknowledgeUnsafeMode: acknowledged(globals),
 		// so a reload can read the file again rather than comparing the startup config with itself
 		...(loaded.path === null ? {} : { configPath: loaded.path }),
@@ -205,6 +208,10 @@ export async function runServe(ctx: Context, globals: Globals & { mode?: string 
 
 	const runtime = buildRuntime(ctx, globals);
 	const state = await runtime.up();
+	ctx.files.writeText(
+		`${loaded.state}/${READY_FILE}`,
+		JSON.stringify({ pid: process.pid, warnings: state.warnings })
+	);
 	emit(ctx, globals, state, () =>
 		[
 			`mode ${state.mode}`,
@@ -234,6 +241,15 @@ export async function runServe(ctx: Context, globals: Globals & { mode?: string 
 			// and reads the live nftables table, which is the only way `egress.policy_drift` ever
 			// gets an input; the reading lands in the next sweep rather than this one
 			void runtime.refreshEgress();
+			// a certificate issued or renewed since start is bound without a restart
+			runtime.rebindCertificates().catch((error: unknown) => {
+				ctx.io.err(
+					`certificates: ${error instanceof Error ? error.message : String(error)}`
+				);
+			});
+			runtime.fireCrons().catch((error: unknown) => {
+				ctx.io.err(`cron: ${error instanceof Error ? error.message : String(error)}`);
+			});
 		} catch (error) {
 			// a probe that throws must not take the box down with it; it is diagnostics
 			ctx.io.err(
@@ -429,16 +445,36 @@ export async function runUp(
 	// detached, with its output in a file; inheriting hands the child this process's stdout, so
 	// nothing reading it gets EOF while a process meant to outlive `up` holds the other end
 	const log = `${loaded.state}/logs/serve.log`;
+	const ready = `${loaded.state}/${READY_FILE}`;
+	ctx.files.remove(ready);
 	const started = ctx.runner.spawn(process.execPath, argv, { logFile: log });
 	if (started.pid !== null) ctx.files.writeText(path, String(started.pid));
 
 	// without this, a child that dies on its configuration still leaves `up` reporting a pid and
 	// exiting 0, and whatever it printed goes to a terminal nobody is reading
-	const died = await Promise.race([
-		started.exited.then((code) => code),
-		new Promise<null>((resolve) => setTimeout(() => resolve(null), STARTUP_GRACE_MS))
-	]);
-	if (died !== null) {
+	let died: number | null = null;
+	void started.exited.then((code) => (died = code));
+	interface Ready {
+		pid?: number;
+		warnings?: string[];
+	}
+	let answer: Ready | null = null;
+	for (let waited = 0; waited < STARTUP_TIMEOUT_MS; waited += STARTUP_POLL_MS) {
+		if (ctx.files.exists(ready)) {
+			const said: Ready = JSON.parse(ctx.files.readText(ready) || '{}');
+			if (said.pid === started.pid) answer = said;
+		}
+		if (answer !== null || died !== null) break;
+		await new Promise((resolve) => setTimeout(resolve, STARTUP_POLL_MS));
+	}
+	if (answer === null && died === null) {
+		ctx.io.err(
+			`bastion is still starting after ${STARTUP_TIMEOUT_MS / 1000}s as pid ${started.pid}; ` +
+				`watch ${log}`
+		);
+		return 3;
+	}
+	if (answer === null) {
 		ctx.files.remove(path);
 		// the refusal is in the log rather than on this terminal, and the child is dead so the
 		// file is complete; read it back to where an operator is already looking
@@ -453,6 +489,12 @@ export async function runUp(
 		);
 	}
 
+	// what only the child could find out, such as a tenant that did not start
+	for (const warning of answer.warnings ?? []) {
+		if (warnings.includes(warning)) continue;
+		warnings.push(warning);
+		ctx.io.err(warning);
+	}
 	emit(ctx, globals, { pid: started.pid, state: loaded.state, log, warnings }, () =>
 		[
 			`bastion is running as pid ${started.pid ?? '(unknown)'}`,

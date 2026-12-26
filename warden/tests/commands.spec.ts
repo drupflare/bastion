@@ -454,7 +454,7 @@ describe('delivery', () => {
 	 * `bastion rollout <host> --version <id>` printed `1.0.0`, exited 0 and rolled out nothing.
 	 * The spec above passed throughout: it only ever asserted the refusal.
 	 */
-	it('splits traffic to the version named with --to', async () => {
+	it('moves traffic to the version named with --to, and refuses to split it', async () => {
 		const { ctx, io, files } = harness(withBundle);
 		await run(ctx, ['--json', 'deploy', 'www.example.edu', '/srv/payload.tar.gz']);
 		const id = (JSON.parse(io.outText().trim()) as { version: { id: string } }).version.id;
@@ -462,8 +462,10 @@ describe('delivery', () => {
 		const second = withDisk(files);
 		expect(
 			await run(second.ctx, ['rollout', 'www.example.edu', '--to', id, '--percent', '25'])
-		).toBe(EXIT.OK);
-		expect(second.io.outText()).toContain('25');
+		).toBe(EXIT.USAGE);
+		expect(second.io.errText()).toContain('one version of a site at a time');
+		expect(await run(second.ctx, ['rollout', 'www.example.edu', '--to', id])).toBe(EXIT.OK);
+		expect(second.io.outText()).toContain(id);
 	});
 
 	it('exits 2 rolling back a site with nothing to go back to', async () => {
@@ -2197,5 +2199,43 @@ describe('secret scopes', () => {
 			await run(keyring.ctx, ['secrets', 'set', 'A', '--tenant', 'acme', '--value', 'v'])
 		).toBe(EXIT.FAILED);
 		expect(keyring.io.errText()).toContain('file or kms');
+	});
+});
+
+describe('up', () => {
+	/** a child that writes the ready file as `serve` does, or dies without it */
+	function box(ready: string | null) {
+		const h = harness({
+			'/sys/fs/cgroup/cgroup.controllers': 'cpu memory pids',
+			'/proc/self/status': 'Seccomp:\t2\n'
+		});
+		const runner = scriptedRunner();
+		runner.spawn = () => {
+			if (ready !== null) h.files.writeText('/var/lib/bastion/bastion.ready', ready);
+			return {
+				pid: 4242,
+				exited: ready === null ? Promise.resolve(1) : new Promise<number>(() => {}),
+				kill: () => {}
+			};
+		};
+		h.ctx.runner = runner;
+		return h;
+	}
+
+	it('reports running once serve says so, with what did not start', async () => {
+		const h = box(JSON.stringify({ pid: 4242, warnings: ['tenant beta did not start: x'] }));
+		expect(await run(h.ctx, ['up', '--i-understand-this-is-not-multi-tenant-safe'])).toBe(
+			EXIT.OK
+		);
+		expect(h.io.errText()).toContain('tenant beta did not start');
+		expect(h.io.outText()).toContain('running as pid 4242');
+	});
+
+	it('fails when serve exits before it says anything', async () => {
+		const h = box(null);
+		expect(await run(h.ctx, ['up', '--i-understand-this-is-not-multi-tenant-safe'])).not.toBe(
+			EXIT.OK
+		);
+		expect(h.io.outText()).not.toContain('running as pid');
 	});
 });

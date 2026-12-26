@@ -4,9 +4,8 @@ import {
 	VersionStore,
 	buildProject,
 	installAssets,
-	pickVersion,
 	pullBundle,
-	tenantAssets,
+	siteDir,
 	verifyAssets,
 	versionId,
 	writeConfig
@@ -37,11 +36,6 @@ export async function projectFor(
 	for (const finding of built?.refused ?? []) {
 		ctx.io.err(`not carried: ${finding.name} (${finding.type}) -- ${finding.reason}`);
 	}
-	if (built !== null && built.crons.length > 0) {
-		ctx.io.err(
-			`not scheduled: ${built.crons.join(', ')} -- bastion has no cron scheduler, so these never fire`
-		);
-	}
 	return built;
 }
 
@@ -52,7 +46,11 @@ export function versionPayload(ctx: Context, source: string, built: BuiltProject
 		.readDir(built.root)
 		.filter((entry) => !entry.directory)
 		.map((entry) => entry.name);
-	const files = [...names, ...built.assets.map((asset) => `assets/${asset}`)].sort();
+	const files = [
+		...names,
+		...built.assets.map((asset) => `assets/${asset}`),
+		...built.migrations
+	].sort();
 	return new Uint8Array(
 		Buffer.concat(
 			files.flatMap((name) => [
@@ -73,7 +71,7 @@ export function annotationsFor(bundle: string, built: BuiltProject | null): Reco
  * Makes a version the one the site runs: its bundle, bindings and assets.
  *
  * The runtime reads the site's config and never the version store, so recording a deployment alone
- * changed nothing that was served. A tenant has one assets folder and its first site owns it.
+ * changed nothing that was served.
  */
 export function activate(
 	ctx: Context,
@@ -112,13 +110,12 @@ export function activate(
 		}))
 	};
 
-	const owns = tenant.sites[0]?.host === host;
 	const install =
-		worker !== undefined && owns && ctx.files.isDirectory(`${bundle}/assets`)
+		worker !== undefined && ctx.files.isDirectory(`${bundle}/assets`)
 			? installAssets(
 					ctx,
 					`${bundle}/assets`,
-					tenantAssets(loaded.state, tenant.name),
+					`${siteDir(ctx.files, `${loaded.state}/tenants/${tenant.name}`, tenant, host)}/assets`,
 					verifyAssets(ctx, bundle) ?? []
 				)
 			: null;
@@ -338,18 +335,27 @@ export function runRollout(
 	if (globals.to === undefined) {
 		throw new BastionError('usage', 'name the version to roll out with --to');
 	}
-	const percent = Number(globals.percent ?? '10');
+	const percent = Number(globals.percent ?? '100');
+	// a split would run two workers over one site's database at once, so there is none
+	if (percent !== 0 && percent !== 100) {
+		throw new BastionError(
+			'usage',
+			'bastion serves one version of a site at a time, so --percent is 100 or 0',
+			{ next: `bastion rollout ${host} --to ${globals.to}` }
+		);
+	}
 	const versions = store(ctx, loaded);
-	const deployment = versions.rollout(host, globals.to, percent, 'operator', ctx.now());
-	// shown against a real key, so the split reads as the router will actually apply it
-	const sample = pickVersion(deployment, 'example-session');
-	emit(ctx, globals, { deployment, sample }, () =>
+	const deployment =
+		percent === 100
+			? versions.deploy(host, globals.to, 'operator', ctx.now())
+			: versions.rollout(host, globals.to, 0, 'operator', ctx.now());
+	if (percent === 100) {
+		activate(ctx, globals, loaded, host, versions.get(host, globals.to) as Version);
+	}
+	emit(ctx, globals, { deployment }, () =>
 		kv([
 			['site', host],
-			['current', deployment.current],
-			['canary', deployment.split?.version ?? '(none)'],
-			['share', `${deployment.split?.percent ?? 0}%`],
-			['a sample session goes to', sample]
+			['serving', deployment.current]
 		])
 	);
 }
