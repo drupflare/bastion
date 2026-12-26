@@ -68,6 +68,41 @@ describe('assetResponse', () => {
 		).toBeNull();
 	});
 
+	it('applies _headers and _redirects and never serves either file', async () => {
+		const tree = ctxWith({
+			[`${DIR}/_headers`]: '/agg/*\n  Cache-Control: max-age=600',
+			[`${DIR}/_redirects`]: '/old /agg/a.css 301\n/styles /agg/a.css 200\n/* /nowhere 302',
+			[`${DIR}/agg/a.css`]: 'body{}'
+		});
+		const moved = assetResponse(tree, DIR, get('/old'))!;
+		expect([moved.status, moved.headers.get('location')]).toEqual([301, '/agg/a.css']);
+		expect(await assetResponse(tree, DIR, get('/styles'))!.text()).toBe('body{}');
+		expect(assetResponse(tree, DIR, get('/cdn-cgi/handler/scheduled'))).toBeNull();
+
+		const plain = ctxWith({
+			[`${DIR}/_headers`]: '/agg/*\n  Cache-Control: max-age=600',
+			[`${DIR}/agg/a.css`]: 'body{}'
+		});
+		expect(assetResponse(plain, DIR, get('/agg/a.css'))!.headers.get('cache-control')).toBe(
+			'max-age=600'
+		);
+		expect(assetResponse(plain, DIR, get('/_headers'))).toBeNull();
+	});
+
+	it('answers a folder and an extensionless path with its page', async () => {
+		const tree = ctxWith({
+			[`${DIR}/index.html`]: 'home',
+			[`${DIR}/about.html`]: 'about',
+			[`${DIR}/docs/index.html`]: 'docs'
+		});
+		const served = await Promise.all(
+			['/', '/about', '/docs', '/docs/'].map((path) =>
+				assetResponse(tree, DIR, get(path))!.text()
+			)
+		);
+		expect(served).toEqual(['home', 'about', 'docs', 'docs']);
+	});
+
 	it('keeps a database, a key and a dotfile back, and serves a vendor library', () => {
 		const held = ['drupal/site.sqlite', 'tls.key', '.env', 'core/assets/vendor/jquery.js'];
 		const tree = ctxWith(Object.fromEntries(held.map((path) => [`${DIR}/${path}`, 'x'])));

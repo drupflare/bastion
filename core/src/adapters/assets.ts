@@ -52,7 +52,11 @@ export const SECRET_FILES = [
 	/\.(db|sql|pem|key|p12|pfx|env)$/i
 ];
 
-export const NEVER_SERVED = [...SECRET_FILES, /(^|\/)(node_modules|vendor)\//];
+export const NEVER_SERVED = [
+	...SECRET_FILES,
+	/(^|\/)(node_modules|vendor)\//,
+	/^\/?_(headers|redirects)$/
+];
 
 export type AssetProfile = ProbeProfile;
 
