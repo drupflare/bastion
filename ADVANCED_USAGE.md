@@ -551,14 +551,10 @@ binding    declared as        why it does not carry
 ---------  -----------------  -----------------------------------------------
 PIPE       pipelines          the ingest buffer that batches records into r2
                               is not built yet; write to the r2 binding directly
-
-not scheduled: */15 * * * * -- bastion has no cron scheduler, so these never fire
 ```
 
-Everything it does not list, it carries. The cron line is the one most likely to surprise you:
-workerd has no cron trigger in its schema and no path that reaches a `scheduled()` handler, so a
-timer in front of the node would have nothing to call. Periodic work belongs in a Durable Object
-alarm, which workerd does run.
+Everything it does not list, it carries, cron triggers included: bastion calls `scheduled()` on
+the schedule, in UTC.
 
 ## Running a Model on Your Own Box
 

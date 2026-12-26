@@ -237,7 +237,10 @@ Those are the values under \`runtime.limits\`: \`isolateMemory\`, \`startupMs\`,
 \`alarmMs\`. They are declared and floor-checked, and nothing enforces them. workerd applies none of
 the four and bastion has no check of its own, so raising one changes no behaviour. A tenant's own
 \`limits\` (\`cpu\`, \`memory\`, \`pids\`) are different: they become a cgroup and the kernel enforces
-them.`
+them. Writing that cgroup needs root or a delegated cgroup tree. A tenant with limits does not
+start when the write fails, and the other tenants do; a tenant with none starts and says it runs
+outside a cgroup. A memory limit allows no swap, so a tenant that passes it is killed and
+restarted.`
 	},
 	{
 		id: 'tenants',
@@ -450,13 +453,17 @@ a directory, or a \`.tar.gz\` of one. bastion reads from it:
   modules is used as it stands, and needs no wrangler on the box.
 - \`vars\`, bound as text. Numbers and booleans become their text; an object is refused by name.
 - the bindings, each carried or refused by name.
-- \`assets.directory\`, placed in the tenant's assets folder. \`.assetsignore\` applies, and it,
-  \`_headers\` and \`_redirects\` are never published. A project with assets and no \`main\` is a
-  static site, and gets an entry that serves them.
+- \`assets.directory\`, placed in the site's assets folder. \`.assetsignore\` applies. \`_headers\`
+  and \`_redirects\` are applied to the files the front door serves and are never published
+  themselves. A project with assets and no \`main\` is a static site, and gets an entry that serves
+  them.
+- \`triggers.crons\`, run in UTC with Cloudflare's syntax, where 1 is Sunday.
+- each D1 binding's \`migrations_dir\` (\`migrations\` by default). Files that have not run are
+  applied before the site starts, and recorded in \`d1_migrations\` as wrangler records them.
 - \`.wrangler/deploy/config.json\`, followed when a framework's build writes one, as Nuxt's does.
 
 Each \`deploy\` is a version. \`rollback\` and \`versions pin\` put back that version's code, bindings
-and assets. A tenant has one assets folder, which its first site owns.
+and assets. A rollback does not undo a migration.
 
 Secrets are not in \`wrangler.jsonc\`. Set them with \`bastion secrets set <name> --tenant <tenant>\`.
 
@@ -517,11 +524,22 @@ A slot with no name gets no binding and no service, so a worker that wants none 
 a configuration with none of them in it. The cache is the exception and is always attached:
 without cacheApiOutbound every request answers 500.
 
-Cron triggers do not run. workerd carries no cron field in its schema and serves no path that
-reaches its scheduled handler, so a timer in front of the node has nothing to call and a bundle's
-\`scheduled()\` export never fires. \`site add --template\` prints the cron expressions a manifest
-declares rather than accepting them silently. Work that must happen on a schedule belongs in a
-Durable Object alarm, which workerd does run.
+\`crons\` lists when \`scheduled()\` is called, and \`objects\` binds Durable Object classes beyond
+the first:
+
+    worker:
+      crons: ["*/5 * * * *"]
+      objects:
+        - { binding: LANES, className: RenderLane }
+
+workerd has no scheduler of its own, so a site with crons is started behind a small module bastion
+generates, which calls \`scheduled()\` when this process asks it to. A minute the server was not
+running for is skipped. In a cluster the schedule runs on the site's primary node.
+
+### Several Sites in a Tenant
+
+A tenant's sites run in one workerd process and share its limits. Each has its own assets, its own
+adapter stores and its own Durable Objects. \`isolated\` mode serves one site per tenant.
 
 A bundle holding several scripts and naming no entrypoint is refused rather than guessed. Naming a
 class without a binding, or a binding without a class, is refused at validation: either half alone
@@ -589,13 +607,11 @@ rollback is a pointer move rather than a re-upload.
     bastion deploy www.example.edu ./payload-1.0.2.tar.gz
     bastion deploy www.example.edu https://releases.example.edu/payload-1.0.2.tar.gz
     bastion versions list www.example.edu
-    bastion rollout www.example.edu --to <id> --percent 10
+    bastion rollout www.example.edu --to <id>
     bastion rollback www.example.edu
 
-The rollout split is real: the front door sends that share of traffic to the canary version.
-Traffic is split on a stable key rather than per request, so a visitor stays on one side for the
-whole of a session. Splitting per request would show one user half of each version, which on a CMS
-carrying a session cookie produces a support ticket rather than a signal.
+\`rollout\` moves every request to the version named. bastion does not split traffic between two
+versions: they would run as two workers over one site's database.
 
 \`rollback\` with no argument returns to the version before the current one. It refuses when there
 is nothing behind the current version rather than reinstalling it.`
@@ -875,7 +891,8 @@ and a loop hard-coded to ninety days would renew eleven months early against a r
 
 A certificate change rebinds the listener rather than reloading it. Measured on Bun 1.4.0:
 \`server.reload()\` does not re-read the TLS table, while \`reusePort\` lets the replacement bind
-before the old listener drains, so there is no window where nothing is bound.`
+before the old listener drains, so there is no window where nothing is bound. The running server
+checks the certificate store every second, so an issued or renewed certificate needs no restart.`
 	},
 	{
 		id: 'egress',
@@ -1405,9 +1422,8 @@ that folder itself, before the request reaches the worker, the way Workers Asset
 \`etag\` so a browser can revalidate. Other methods, folders and paths that do not name a file go to
 the worker. In \`isolated\` mode the folder is not reachable from the front door and the worker
 answers for it. If anything after that step fails, the old folder is
-put back, so a refused add leaves the tenant as it was. The step is skipped for a tenant that
-already holds a site, since a tenant serves one site out of one folder. A file that cannot be
-placed answers \`assets_failed\`. The manifest has no module ending, so it is never loaded as a
+put back, so a refused add leaves the tenant as it was. Each site has its own folder. A file that
+cannot be placed answers \`assets_failed\`. The manifest has no module ending, so it is never loaded as a
 module.
 
 A bundle can carry \`box.vars\` at the archive root: a flat json object of strings, numbers and

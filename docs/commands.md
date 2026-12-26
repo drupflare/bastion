@@ -471,16 +471,16 @@ Documented in `bastion manual deploying`.
 
 ### `bastion rollout <host>`
 
-send a share of traffic to a version
+move all traffic to a version
 
 | argument | required | meaning      |
 | -------- | -------- | ------------ |
 | `host`   | yes      | the hostname |
 
-| flag            | meaning                        |
-| --------------- | ------------------------------ |
-| `--to <id>`     | the version to send traffic to |
-| `--percent <n>` | the share, 0 to 100            |
+| flag            | meaning                                  |
+| --------------- | ---------------------------------------- |
+| `--to <id>`     | the version to send traffic to           |
+| `--percent <n>` | 100 (the default), or 0 to clear a split |
 
 Documented in `bastion manual deploying`.
 

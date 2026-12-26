@@ -167,3 +167,7 @@ does run and which the smoke lane already exercised across a 75-chunk replay. `w
 `workerd` plane declares `schedules: cannot(...)` naming the runtime limit rather than the product,
 and `site add --template` prints the cron expressions a manifest declares rather than accepting
 them silently. Revisit only if workerd grows a trigger in its own schema.
+
+Superseded on 2026-12-25: the finding about workerd stands, and bastion now starts a site with crons
+behind a generated entry module that calls `scheduled()` when bastion requests it
+(`core/src/serve/cron.ts`).
