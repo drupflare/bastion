@@ -29,6 +29,9 @@ export function sqliteClient(path: string): SqlClient & { db: DatabaseSync } {
 					result.lastInsertRowid === undefined ? null : Number(result.lastInsertRowid)
 			};
 		},
+		script: async (sql: string) => {
+			db.exec(sql);
+		},
 		close: async () => {
 			db.close();
 		}

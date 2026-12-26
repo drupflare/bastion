@@ -36,6 +36,7 @@ export function sqlStore(dialect: SqlDialect, client: SqlClient, label?: string)
 		unreachableReason: () => unreachable,
 		query: (sql: string, params: SqlValue[] = []) =>
 			client.query(placeholders(sql, dialect), params),
+		...(client.script === undefined ? {} : { script: client.script.bind(client) }),
 		batch: async (statements) => {
 			const out: SqlResult[] = [];
 			for (const statement of statements) {

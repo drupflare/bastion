@@ -190,6 +190,8 @@ export interface PlanInput {
 		/** each becomes a wrapped binding presenting the Workers AI api over the ai adapter */
 		ai?: string[];
 	};
+	/** Durable Object classes after the first */
+	objects?: { binding: string; className: string }[];
 	/** plain text bindings the bundle reads as vars */
 	vars: Record<string, string>;
 	/**
@@ -344,6 +346,15 @@ export function planSite(input: PlanInput): CapnpConfig {
 			className: object.className
 		});
 	}
+	// a further class is stored under its own key; the first keeps the site's, where its data is
+	const further = object === null ? [] : (input.objects ?? []);
+	for (const extra of further) {
+		bindings.push({
+			name: extra.binding,
+			kind: 'durableObjectNamespace',
+			className: extra.className
+		});
+	}
 	if (input.bindings.assets !== undefined) {
 		bindings.push({
 			name: input.bindings.assets,
@@ -437,7 +448,13 @@ export function planSite(input: PlanInput): CapnpConfig {
 				uniqueKey: input.uniqueKey,
 				enableSql: true,
 				preventEviction: input.residency === 'pin'
-			}
+			},
+			...further.map((extra) => ({
+				className: extra.className,
+				uniqueKey: `${input.uniqueKey}:${extra.className}`,
+				enableSql: true,
+				preventEviction: input.residency === 'pin'
+			}))
 		];
 		main.durableObjectStorage = { localDisk: ADAPTER_SERVICES.storage };
 	}

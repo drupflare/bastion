@@ -29,7 +29,7 @@ export interface TemplatePlan {
 	/** the block a site config carries, derived from the manifest */
 	worker: SiteWorkerConfig;
 	findings: BindingFinding[];
-	/** cron expressions the manifest declares, which bastion has no scheduler for yet */
+	/** cron expressions the manifest declares, also carried on `worker` */
 	crons: string[];
 	name: string | null;
 }
@@ -217,7 +217,8 @@ export function planFromManifest(manifest: unknown): TemplatePlan {
 	const objectList = Array.isArray(objects) ? (objects as Record<string, unknown>[]) : [];
 	let durableObject: string | undefined;
 	let durableObjectClass: string | null = null;
-	for (const [index, entry] of objectList.entries()) {
+	const further: { binding: string; className: string }[] = [];
+	for (const entry of objectList) {
 		const name = typeof entry.name === 'string' ? entry.name : '';
 		const className = typeof entry.class_name === 'string' ? entry.class_name : '';
 		if (name === '' || className === '') continue;
@@ -231,16 +232,12 @@ export function planFromManifest(manifest: unknown): TemplatePlan {
 			);
 			continue;
 		}
-		// one workerd process is one Durable Object consistency domain and the generator emits one
-		// namespace, so a second class would bind to a namespace that is not there
-		if (index > 0 && durableObject !== undefined) {
-			findings.push(
-				refused(name, 'durable_objects', 'bastion binds one Durable Object class per site')
-			);
-			continue;
+		if (durableObject === undefined) {
+			durableObject = name;
+			durableObjectClass = className;
+		} else {
+			further.push({ binding: name, className });
 		}
-		durableObject = name;
-		durableObjectClass = className;
 		findings.push(carried(name, 'durable_objects'));
 	}
 
@@ -280,6 +277,8 @@ export function planFromManifest(manifest: unknown): TemplatePlan {
 			...(typeof doc.main === 'string' ? { main: doc.main } : {}),
 			durableObjectClass,
 			...(durableObject === undefined ? {} : { durableObject }),
+			...(further.length === 0 ? {} : { objects: further }),
+			...(crons === undefined || crons.length === 0 ? {} : { crons }),
 			...(assets === undefined ? {} : { assets }),
 			kv,
 			d1,

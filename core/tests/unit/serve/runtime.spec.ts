@@ -12,6 +12,7 @@ import { cgroupPath } from '../../../src/isolation/cgroups';
 import { envSecrets, fileSecrets, tenantScope, type SecretStore } from '../../../src/secrets/store';
 import { Runtime, markStale } from '../../../src/serve/runtime';
 import { SessionStore } from '../../../src/serve/session';
+import { siteSocket } from '../../../src/serve/sites';
 import { bundleFrom } from '../../../src/serve/static';
 import { TokenStore } from '../../../src/serve/tokens';
 
@@ -1437,5 +1438,136 @@ describe('Runtime tenant secrets', () => {
 		await ready;
 		(h.config.tenants[0] as { sites: SiteConfig[] }).sites[0]!.bindings = { MODE: 'from-var' };
 		await expect(runtime().startTenant('acme')).rejects.toThrow(/same name as a binding/);
+	});
+});
+
+describe('Runtime with several sites, limits and schedules', () => {
+	const STATE = '/var/lib/bastion/tenants/acme';
+
+	function box(tenants: BastionConfig['tenants']) {
+		const h = harness({
+			state: '/var/lib/bastion',
+			tenants,
+			// the https default would need a certificate this box does not have
+			listeners: {
+				http: { address: '127.0.0.1:8080' },
+				management: { address: '127.0.0.1:8787' }
+			}
+		});
+		h.files.writeText(`${BUNDLE}/index.js`, 'export default {}');
+		const spawn = h.runner.spawn;
+		h.runner.spawn = (command, args, options) => ({
+			...spawn(command, args, options),
+			exited: new Promise<number>(() => {})
+		});
+		let now = 0;
+		h.ctx.now = () => now;
+		const sent: Request[] = [];
+		const runtime = new Runtime(h.ctx, {
+			config: h.config,
+			host: h.host,
+			upstream: async (_route, request) => {
+				sent.push(request);
+				return new Response('ok');
+			},
+			binary: '/usr/local/bin/workerd',
+			adapters: memoryAdapters,
+			platform: 'linux',
+			acknowledgeUnsafeMode: true
+		});
+		return {
+			h,
+			runtime,
+			sent,
+			at: (ms: number) => {
+				now = ms;
+			}
+		};
+	}
+
+	const site = (host: string, over: Partial<SiteConfig> = {}): SiteConfig => ({
+		host,
+		bundle: BUNDLE,
+		...over
+	});
+
+	it('runs every site of a tenant in one process, each with its own socket and state', async () => {
+		const { h, runtime } = box([
+			{ name: 'acme', sites: [site('a.example.edu'), site('b.example.edu')] }
+		]);
+		await runtime.startTenant('acme');
+
+		const capnp = h.files.readText(`${STATE}/config.capnp`);
+		expect(capnp).toContain(`unix:${STATE}/http.sock`);
+		expect(capnp).toContain(`unix:${STATE}/${siteSocket('b.example.edu')}`);
+		expect(capnp).toContain(`unix:${STATE}/a1/cache.sock`);
+		expect(capnp).toContain('acme:a.example.edu');
+		expect(capnp).toContain('acme:b.example.edu');
+		expect(h.files.exists(`${STATE}/sites/b.example.edu/assets`)).toBe(true);
+		expect(h.runner.calls.filter((call) => call.mode === 'spawn')).toHaveLength(1);
+	});
+
+	it('keeps the first site where its data is when the order changes', async () => {
+		const { h, runtime } = box([
+			{ name: 'acme', sites: [site('a.example.edu'), site('b.example.edu')] }
+		]);
+		await runtime.startTenant('acme');
+		h.config.tenants[0]!.sites.reverse();
+		await runtime.swapTenant('acme');
+
+		expect(h.files.readText(`${STATE}/root-site`)).toBe('a.example.edu\n');
+		expect(h.files.exists(`${STATE}/sites/a.example.edu`)).toBe(false);
+	});
+
+	it('runs a tenant with no limits outside a cgroup, and refuses one that has them', async () => {
+		const unbounded = box([{ name: 'acme', sites: [site('a.example.edu')] }]);
+		const bounded = box([
+			{ name: 'acme', sites: [site('a.example.edu')], limits: { memory: 4096 } }
+		]);
+		for (const { h } of [unbounded, bounded]) {
+			const write = h.files.writeText;
+			h.files.writeText = (path, text) => {
+				if (path.startsWith('/sys/fs/cgroup')) throw new Error('EROFS');
+				write(path, text);
+			};
+		}
+
+		await unbounded.runtime.startTenant('acme');
+		expect(unbounded.h.io.errText()).toContain('outside a cgroup: EROFS');
+		await expect(bounded.runtime.startTenant('acme')).rejects.toThrow(
+			/cgroup cannot be written/
+		);
+	});
+
+	it('comes up with the tenants that can start and names the one that cannot', async () => {
+		const { runtime } = box([
+			{ name: 'broken', sites: [site('b.example.edu', { bundle: '/srv/nothing' })] },
+			{ name: 'acme', sites: [site('a.example.edu')] }
+		]);
+		const state = await runtime.up();
+
+		expect(state.tenants).toEqual(['acme']);
+		expect(state.warnings.join('\n')).toContain('tenant broken did not start');
+	});
+
+	it('calls scheduled once in each minute a cron is due', async () => {
+		const { runtime, sent, at } = box([
+			{
+				name: 'acme',
+				sites: [site('a.example.edu', { worker: { crons: ['*/5 * * * *'] } })]
+			}
+		]);
+		await runtime.startTenant('acme');
+
+		// the minute it started in does not fire
+		await runtime.fireCrons();
+		for (const ms of [60_000, 300_000, 301_000, 360_000]) {
+			at(ms);
+			await runtime.fireCrons();
+		}
+
+		expect(sent).toHaveLength(1);
+		expect(new URL(sent[0]!.url).pathname).toBe('/cdn-cgi/handler/scheduled');
+		expect(sent[0]!.headers.get('x-bastion-cron')).toMatch(/^[0-9a-f]{48}$/);
 	});
 });

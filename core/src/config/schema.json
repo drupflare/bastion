@@ -504,6 +504,30 @@
 					"type": "string",
 					"minLength": 1
 				},
+				"objects": {
+					"type": "array",
+					"items": {
+						"type": "object",
+						"required": ["binding", "className"],
+						"additionalProperties": false,
+						"properties": {
+							"binding": {
+								"type": "string",
+								"minLength": 1
+							},
+							"className": {
+								"type": "string",
+								"minLength": 1
+							}
+						}
+					}
+				},
+				"crons": {
+					"type": "array",
+					"items": {
+						"type": "string"
+					}
+				},
 				"assets": {
 					"type": "string",
 					"minLength": 1

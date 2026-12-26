@@ -839,6 +839,7 @@ export {
 	type Account,
 	type Session
 } from './serve/session';
+export { siteDir } from './serve/sites';
 export {
 	ABSENT_PAGE,
 	INDEX,

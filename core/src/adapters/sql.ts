@@ -18,6 +18,8 @@ export interface SqlResult {
  */
 export interface SqlClient {
 	query(sql: string, params: SqlValue[]): Promise<SqlResult>;
+	/** runs several statements at once; absent on a driver that cannot */
+	script?(sql: string): Promise<void>;
 	close?(): Promise<void>;
 }
 
@@ -64,6 +66,7 @@ export function placeholders(sql: string, dialect: SqlDialect): string {
 export interface SqlStore extends Driver {
 	dialect(): SqlDialect;
 	query(sql: string, params?: SqlValue[]): Promise<SqlResult>;
+	script?(sql: string): Promise<void>;
 	batch(statements: { sql: string; params?: SqlValue[] }[]): Promise<SqlResult[]>;
 }
 

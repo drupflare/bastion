@@ -166,6 +166,10 @@ export interface SiteWorkerConfig {
 	ai?: string[];
 	compatibilityDate?: string;
 	compatibilityFlags?: string[];
+	/** Durable Object classes after the first, each in a namespace of its own */
+	objects?: { binding: string; className: string }[];
+	/** when `scheduled()` is called, in Cloudflare's cron syntax and UTC */
+	crons?: string[];
 }
 
 export interface SiteConfig {

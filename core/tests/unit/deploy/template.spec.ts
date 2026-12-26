@@ -202,7 +202,7 @@ describe('what the reader refuses across every template', () => {
 		expect(plan.worker.durableObjectClass).toBeNull();
 	});
 
-	it('refuses a second durable object class rather than binding a namespace that is absent', () => {
+	it('carries a second durable object class beside the first', () => {
 		const plan = planFromManifest({
 			durable_objects: {
 				bindings: [
@@ -212,7 +212,8 @@ describe('what the reader refuses across every template', () => {
 			}
 		});
 		expect(plan.worker.durableObject).toBe('A');
-		expect(refusals(plan).map((f) => f.name)).toEqual(['B']);
+		expect(plan.worker.objects).toEqual([{ binding: 'B', className: 'Second' }]);
+		expect(refusals(plan)).toEqual([]);
 	});
 
 	it('carries a queue producer', () => {

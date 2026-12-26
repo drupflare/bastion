@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { buildAdapters, type AdapterClients, type AdapterInput } from '../adapters/build';
 import { ADAPTER_SLOTS, handleSlot, type AdapterSet } from '../adapters/server';
 import { handleApi, type ApiDeps, type ApiHandler } from '../api/server';
@@ -57,7 +57,10 @@ import { buildSecrets, tenantScope, type SecretStore } from '../secrets/store';
 import { TenantSupervisor } from '../supervise/tenant';
 import { ACME_CHALLENGE_PREFIX, httpResponder } from '../tls/acme';
 import { CertificateStore } from '../tls/store';
+import { CRON_HEADER, CRON_MODULE, CRON_PATH, CRON_TOKEN_VAR, cronEntry, parseCron } from './cron';
+import { applyMigrations } from './migrations';
 import { nonce, securityHeaders } from './security';
+import { mergePlans, siteDir, siteSocket } from './sites';
 import { serveStatic, type AssetBundle } from './static';
 
 export interface RuntimeOptions {
@@ -185,6 +188,16 @@ export interface RuntimeState {
 	warnings: string[];
 }
 
+/** one site of a tenant, as it was planned */
+interface PlannedSite {
+	site: SiteConfig;
+	/** where this site's adapters and assets keep their files */
+	dir: string;
+	bundle: string;
+	plan: CapnpConfig;
+	d1: string[];
+}
+
 /**
  * Everything `bastion serve` drives, in one place.
  *
@@ -222,11 +235,18 @@ export class Runtime {
 	 */
 	readonly unattributed = new Map<string, number>();
 
+	/** proves a scheduled call came from this process; new on every start */
+	private readonly cronToken = randomBytes(24).toString('hex');
+	/** the minute crons were last checked, so a start does not fire the one it is in */
+	private cronMinute: number;
+	private boundMaterial = '';
+
 	constructor(ctx: Context, options: RuntimeOptions) {
 		this.ctx = ctx;
 		this.options = options;
 		this.ledger = new HealthLedger(ctx, options.config.state);
 		this.startedAt = ctx.now();
+		this.cronMinute = Math.floor(this.startedAt / 60_000);
 	}
 
 	/**
@@ -310,84 +330,119 @@ export class Runtime {
 	 * so `up` spawned workerd against a path that did not exist. Generating it here is what makes
 	 * the declarative config the thing that actually runs, for any bundle rather than one shape.
 	 */
-	private async writeCapnp(
-		tenant: TenantConfig,
-		paths: SandboxPaths
-	): Promise<CapnpConfig | null> {
+	private async writeCapnp(tenant: TenantConfig, paths: SandboxPaths): Promise<PlannedSite[]> {
 		const config = this.options.config;
-		const site = tenant.sites[0];
-		if (site === undefined) return null;
-
-		const worker = resolveSiteWorker(site.worker);
-		const bundle = await this.bundleFor(site, paths);
-		const secrets = await this.tenantSecrets(tenant.name);
-
-		// workerd refuses a `disk` service whose directory is absent, and its own storage is one:
-		// `Directory named "bastion_storage" not found`. It creates neither, so bastion does
-		for (const dir of ['storage', 'assets', 'adapters']) {
-			this.ctx.files.mkdirp(`${paths.state}/${dir}`);
-		}
-
-		// a unix socket outlives the process that bound it and workerd answers `Address already in
-		// use` rather than replacing it, so an unclean stop blocks every later start
-		this.ctx.files.remove(`${paths.state}/${TENANT_SOCKET}`);
-		for (const slot of ADAPTER_SLOTS) {
-			this.ctx.files.remove(socketFor({ adapterDir: `${paths.state}/adapters` }, slot));
-		}
+		if (tenant.sites.length === 0) return [];
 
 		// in a guest the capnp names paths inside it, which are not the host paths bastion holds:
 		// the drives are mounted at a fixed layout and the adapter sockets are the guest's own
 		const inGuest = config.mode === 'isolated';
-		const hostModules = modulesFrom(this.ctx, bundle, worker.main, paths.state);
-		const plan = planSite({
-			tenant,
-			site,
-			paths: inGuest
-				? guestPaths()
-				: {
-						bundle,
-						storage: `${paths.state}/storage`,
-						assets: `${paths.state}/assets`,
-						adapterDir: `${paths.state}/adapters`,
-						listenSocket: `${paths.state}/${TENANT_SOCKET}`
-					},
-			// the embeds resolve against the capnp's own directory, which is the tenant state dir
-			modules: inGuest
-				? hostModules.map((module) => ({ ...module, embed: `bundle/${module.name}` }))
-				: hostModules,
-			compatibilityDate: worker.compatibilityDate ?? DEFAULT_COMPATIBILITY_DATE,
-			compatibilityFlags: worker.compatibilityFlags ?? DEFAULT_COMPATIBILITY_FLAGS,
-			uniqueKey: `${tenant.name}:${site.host}`,
-			durableObjectClass: worker.durableObjectClass ?? undefined,
-			residency: config.runtime.residency,
-			// every slot the site declared, not the five this once carried: a `worker` block naming
-			// a d1 or an ai binding validated, generated nothing, and the bundle found the binding
-			// missing at runtime
-			bindings: {
-				durableObject: worker.durableObject,
-				assets: worker.assets,
-				kv: worker.kv,
-				r2: worker.r2,
-				queues: worker.queues,
-				d1: worker.d1,
-				vectorize: worker.vectorize,
-				ai: worker.ai,
-				images: worker.images,
-				email: worker.email,
-				analytics: worker.analytics,
-				browser: worker.browser,
-				hyperdrive: worker.hyperdrive,
-				...(worker.versionMetadata === undefined
-					? {}
-					: { versionMetadata: worker.versionMetadata })
-			},
-			vars: site.bindings ?? {},
-			secrets
-		});
-		this.ctx.files.writeText(paths.config, renderConfig(plan));
+		if (inGuest && tenant.sites.length > 1) {
+			throw new BastionError(
+				'preflight-unsupported',
+				`\`isolated\` serves one site per tenant, and ${tenant.name} has ${tenant.sites.length}`,
+				{ next: 'bastion tenant add' }
+			);
+		}
+		const secrets = await this.tenantSecrets(tenant.name);
+
+		// a unix socket outlives the process that bound it and workerd answers `Address already in
+		// use` rather than replacing it, so an unclean stop blocks every later start
+		if (this.ctx.files.isDirectory(paths.state)) {
+			for (const entry of this.ctx.files.readDir(paths.state)) {
+				if (entry.name.endsWith('.sock')) {
+					this.ctx.files.remove(`${paths.state}/${entry.name}`);
+				}
+			}
+		}
+
+		const sites: PlannedSite[] = [];
+		for (const [index, site] of tenant.sites.entries()) {
+			const worker = resolveSiteWorker(site.worker);
+			const dir = siteDir(this.ctx.files, paths.state, tenant, site.host);
+			const bundle = await this.bundleFor(site, { ...paths, state: dir });
+			const adapterDir = `${paths.state}/${index === 0 ? 'adapters' : `a${index}`}`;
+			const socket = index === 0 ? TENANT_SOCKET : siteSocket(site.host);
+
+			// workerd refuses a `disk` service whose directory is absent, and its own storage is
+			// one: `Directory named "bastion_storage" not found`. It creates neither, so bastion does
+			for (const needed of [`${paths.state}/storage`, `${dir}/assets`, adapterDir]) {
+				this.ctx.files.mkdirp(needed);
+			}
+			for (const slot of ADAPTER_SLOTS) {
+				this.ctx.files.remove(socketFor({ adapterDir }, slot));
+			}
+
+			let modules = modulesFrom(this.ctx, bundle, worker.main, paths.state);
+			if (inGuest) {
+				modules = modules.map((module) => ({ ...module, embed: `bundle/${module.name}` }));
+			}
+			const scheduled = (worker.crons?.length ?? 0) > 0;
+			const [main] = modules;
+			if (scheduled && main !== undefined) {
+				modules = [
+					{ name: CRON_MODULE, kind: 'esModule', source: cronEntry(main.name) },
+					...modules
+				];
+			}
+
+			const plan = planSite({
+				tenant,
+				site,
+				paths: inGuest
+					? guestPaths()
+					: {
+							bundle,
+							storage: `${paths.state}/storage`,
+							assets: `${dir}/assets`,
+							adapterDir,
+							listenSocket: `${paths.state}/${socket}`
+						},
+				// the embeds resolve against the capnp's own directory, which is the tenant state dir
+				modules,
+				compatibilityDate: worker.compatibilityDate ?? DEFAULT_COMPATIBILITY_DATE,
+				compatibilityFlags: worker.compatibilityFlags ?? DEFAULT_COMPATIBILITY_FLAGS,
+				uniqueKey: `${tenant.name}:${site.host}`,
+				durableObjectClass: worker.durableObjectClass ?? undefined,
+				objects: worker.objects,
+				residency: config.runtime.residency,
+				// every slot the site declared, not the five this once carried: a `worker` block
+				// naming a d1 or an ai binding validated, generated nothing, and the bundle found
+				// the binding missing at runtime
+				bindings: {
+					durableObject: worker.durableObject,
+					assets: worker.assets,
+					kv: worker.kv,
+					r2: worker.r2,
+					queues: worker.queues,
+					d1: worker.d1,
+					vectorize: worker.vectorize,
+					ai: worker.ai,
+					images: worker.images,
+					email: worker.email,
+					analytics: worker.analytics,
+					browser: worker.browser,
+					hyperdrive: worker.hyperdrive,
+					...(worker.versionMetadata === undefined
+						? {}
+						: { versionMetadata: worker.versionMetadata })
+				},
+				vars: {
+					...(site.bindings ?? {}),
+					...(scheduled ? { [CRON_TOKEN_VAR]: this.cronToken } : {})
+				},
+				secrets
+			});
+			sites.push({ site, dir, bundle, plan, d1: worker.d1 ?? [] });
+		}
+
+		this.ctx.files.writeText(
+			paths.config,
+			renderConfig(mergePlans(sites.map((entry) => entry.plan)))
+		);
 		// the rendered config now holds this tenant's secret values in the clear
 		this.ctx.files.chmod(paths.config, 0o600);
-		return plan;
+		return sites;
 	}
 
 	/**
@@ -438,14 +493,14 @@ export class Runtime {
 	 * addresses, nothing ever bound them, and a bundle using KV, D1, the Cache API or any other
 	 * adapter met a connection error on its first call while a worker with no bindings served fine.
 	 */
-	private async bindAdapters(tenant: TenantConfig, paths: SandboxPaths, plan: CapnpConfig) {
+	private async bindAdapters(tenant: TenantConfig, { site, dir, plan }: PlannedSite) {
 		const build = this.options.adapters ?? buildAdapters;
 		const set = build(this.ctx, {
 			config: this.options.config,
 			tenant,
-			state: paths.state,
+			state: dir,
 			analytics: this.dataPoints,
-			...(tenant.sites[0] === undefined ? {} : { site: tenant.sites[0] }),
+			site,
 			...(this.options.clients === undefined ? {} : { clients: this.options.clients })
 		});
 
@@ -491,7 +546,7 @@ export class Runtime {
 			// what keeps them private rather than the socket's own bits
 			if (vsock !== null) this.ctx.files.chmod(unix, 0o666);
 		}
-		this.adapters.set(tenant.name, bound);
+		this.adapters.set(tenant.name, [...(this.adapters.get(tenant.name) ?? []), ...bound]);
 		return set;
 	}
 
@@ -578,10 +633,11 @@ export class Runtime {
 		let bytes = this.ctx.files.size(`${staging}/config.capnp`);
 		const site = tenant.sites[0];
 		if (site !== undefined) {
+			const dir = siteDir(this.ctx.files, paths.state, tenant, site.host);
 			// modules sit at the top of the bundle; the assets are a tree
 			for (const [from, into, nested] of [
-				[await this.bundleFor(site, paths), `${staging}/bundle`, false],
-				[`${paths.state}/assets`, `${staging}/assets`, true]
+				[await this.bundleFor(site, { ...paths, state: dir }), `${staging}/bundle`, false],
+				[`${dir}/assets`, `${staging}/assets`, true]
 			] as const) {
 				if (!this.ctx.files.exists(from)) continue;
 				bytes += this.stageFiles(from, into, nested);
@@ -646,11 +702,40 @@ export class Runtime {
 
 		const paths = this.pathsFor(tenant);
 		this.ctx.files.mkdirp(paths.state);
-		const plan = await this.writeCapnp(declared, paths);
+		const sites = await this.writeCapnp(declared, paths);
 		// the sockets are bound BEFORE workerd starts; a tenant that beats its own adapters up
 		// answers the first request out of an error path rather than out of its cache
-		if (plan !== null) await this.bindAdapters(declared, paths, plan);
-		applyCgroup(this.ctx, tenant, declared.limits ?? {});
+		for (const site of sites) {
+			const set = await this.bindAdapters(declared, site);
+			if (set.sql !== undefined) {
+				const applied = await applyMigrations(this.ctx, set.sql, site.bundle, site.d1);
+				if (applied.length > 0) {
+					this.ctx.io.err(`${site.site.host}: applied ${applied.join(', ')}`);
+				}
+			}
+		}
+
+		// a tenant with limits does not run without them; one with none has nothing to lose
+		const limits = declared.limits ?? {};
+		const bounded = [limits.cpu, limits.memory, limits.pids].some((set) => set !== undefined);
+		const cgroup = (step: () => void): boolean => {
+			try {
+				step();
+				return true;
+			} catch (error) {
+				const why = error instanceof Error ? error.message : String(error);
+				if (bounded) {
+					throw new BastionError(
+						'preflight-unsupported',
+						`${tenant} has limits and its cgroup cannot be written: ${why}`,
+						{ next: 'bastion doctor' }
+					);
+				}
+				this.ctx.io.err(`${tenant} runs outside a cgroup: ${why}`);
+				return false;
+			}
+		};
+		cgroup(() => applyCgroup(this.ctx, tenant, limits));
 
 		if (config.mode === 'hardened') {
 			await createNetns(this.ctx, tenant);
@@ -679,11 +764,23 @@ export class Runtime {
 			configPath: paths.config,
 			// the dead process still holds its socket name and workerd refuses to bind over one;
 			// only this tenant's own, since the adapter sockets beside it are bastion's and live
-			beforeStart: () => this.ctx.files.remove(`${paths.state}/${TENANT_SOCKET}`),
+			beforeStart: () => {
+				this.ctx.files.remove(`${paths.state}/${TENANT_SOCKET}`);
+				for (const { plan } of sites) {
+					for (const socket of plan.sockets) {
+						this.ctx.files.remove(socket.address.replace(/^unix:/, ''));
+					}
+				}
+			},
 			// every start, not the first: a restart that skipped this would bring the tenant back
 			// with no cgroup, which is worst exactly when the kill was an OOM
 			onStart: (pid) => {
-				attachPid(this.ctx, tenant, pid);
+				try {
+					cgroup(() => attachPid(this.ctx, tenant, pid));
+				} catch (error) {
+					this.ctx.io.err(error instanceof Error ? error.message : String(error));
+					supervisor.stop();
+				}
 				this.ctx.files.writeText(`${paths.state}/${RUNTIME_PIDFILE}`, String(pid));
 				// the configuration this process is actually running with, which is what `reload`
 				// has to compare against
@@ -836,9 +933,7 @@ export class Runtime {
 		ask: ReplicaRequest,
 		from: string
 	): Promise<{ ok: boolean; detail: string }> {
-		const tenant = this.options.config.tenants.find((entry) =>
-			entry.sites.some((site) => site.host === ask.site)
-		);
+		const tenant = this.holding(ask.site);
 		if (tenant === undefined) {
 			return { ok: false, detail: `this node holds no site called ${ask.site}` };
 		}
@@ -853,20 +948,9 @@ export class Runtime {
 		// far and says nothing to the worker about who owns the site
 		const owner = (ask as { ownerToken?: string }).ownerToken ?? '';
 
-		const route: Route = {
-			host: ask.site,
-			tenant: tenant.name,
-			site: ask.site,
-			capabilities: { ...DEFAULT_CAPABILITIES, ...(tenant.capabilities ?? {}) },
-			primary: null,
-			replicas: [],
-			names: [ask.site],
-			canonical: null,
-			forceHttps: false
-		};
 		try {
 			const answer = await this.tenantUpstream()(
-				route,
+				this.localRoute(tenant, ask.site),
 				new Request(url, {
 					method: 'POST',
 					headers: { host: ask.site, 'x-cfw-owner-token': owner }
@@ -880,6 +964,90 @@ export class Runtime {
 		} catch (error) {
 			return { ok: false, detail: error instanceof Error ? error.message : String(error) };
 		}
+	}
+
+	private holding(host: string): TenantConfig | undefined {
+		return this.options.config.tenants.find((entry) =>
+			entry.sites.some((site) => site.host === host)
+		);
+	}
+
+	/** a route for a request this process makes itself, which never meets the front door */
+	private localRoute(tenant: TenantConfig, host: string): Route {
+		return {
+			host,
+			tenant: tenant.name,
+			site: host,
+			capabilities: { ...DEFAULT_CAPABILITIES, ...(tenant.capabilities ?? {}) },
+			primary: null,
+			replicas: [],
+			names: [host],
+			canonical: null,
+			forceHttps: false
+		};
+	}
+
+	/**
+	 * Calls `scheduled()` on every site with a cron due in this minute, once per minute. A minute
+	 * the process was not running for is skipped, as Cloudflare does not replay one either.
+	 */
+	async fireCrons(): Promise<void> {
+		const minute = Math.floor(this.ctx.now() / 60_000);
+		if (minute === this.cronMinute) return;
+		this.cronMinute = minute;
+		const at = new Date(minute * 60_000);
+
+		const calls: Promise<void>[] = [];
+		for (const tenant of this.options.config.tenants) {
+			if (!this.brought.has(tenant.name)) continue;
+			for (const site of tenant.sites) {
+				// a replica's schedule fires where the primary is
+				if (this.options.config.cluster !== undefined) {
+					if ((site.primary ?? this.nodeId) !== this.nodeId) continue;
+				}
+				for (const expression of site.worker?.crons ?? []) {
+					if (parseCron(expression)(at)) {
+						calls.push(this.scheduled(tenant, site.host, expression, at));
+					}
+				}
+			}
+		}
+		await Promise.all(calls);
+	}
+
+	private async scheduled(
+		tenant: TenantConfig,
+		host: string,
+		expression: string,
+		at: Date
+	): Promise<void> {
+		const url = new URL(`http://${host}${CRON_PATH}`);
+		url.searchParams.set('cron', expression);
+		url.searchParams.set('time', String(at.getTime()));
+		try {
+			const answer = await this.tenantUpstream()(
+				this.localRoute(tenant, host),
+				new Request(url, { headers: { host, [CRON_HEADER]: this.cronToken } }),
+				'127.0.0.1'
+			);
+			if (!answer.ok) {
+				this.ctx.io.err(`${host}: the cron ${expression} answered ${answer.status}`);
+			}
+		} catch (error) {
+			const why = error instanceof Error ? error.message : String(error);
+			this.ctx.io.err(`${host}: the cron ${expression} failed: ${why}`);
+		}
+	}
+
+	/** rebinds the TLS listeners when the certificate store changed, so no restart is needed */
+	async rebindCertificates(): Promise<void> {
+		if (this.listeners.size === 0) return;
+		const material = this.material();
+		const held = JSON.stringify(material);
+		if (held === this.boundMaterial) return;
+		this.boundMaterial = held;
+		if (this.listeners.has('https') && material.length > 0) await this.bind('https', material);
+		if (this.listeners.has('management')) await this.bindManagement();
 	}
 
 	/** the management listener, which is a different origin from every tenant's site */
@@ -1010,6 +1178,7 @@ export class Runtime {
 		// `isolated` has no host binary to look for, and this stopped before the first tenant on
 		// that alone: the box came up reporting `0 tenants running` with nothing saying why
 		const needsBinary = this.options.config.mode !== 'isolated';
+		let first: unknown;
 		for (const tenant of this.options.config.tenants) {
 			if (needsBinary && this.options.binary === undefined) break;
 			// a suspended tenant keeps its state and starts nothing; resuming and reloading starts it
@@ -1018,7 +1187,20 @@ export class Runtime {
 				this.ctx.files.remove(`${this.pathsFor(tenant.name).state}/${RUNTIME_DIGEST}`);
 				continue;
 			}
-			await this.startTenant(tenant.name);
+			// one tenant that cannot start must not keep the others down
+			try {
+				await this.startTenant(tenant.name);
+			} catch (error) {
+				await this.stopTenant(tenant.name);
+				first ??= error;
+				const why = error instanceof Error ? error.message : String(error);
+				warnings.push(`tenant ${tenant.name} did not start: ${why}`);
+				this.ctx.io.err(warnings.at(-1) as string);
+			}
+		}
+		if (first !== undefined && this.brought.size === 0) {
+			await this.down();
+			throw first;
 		}
 
 		try {
@@ -1051,6 +1233,7 @@ export class Runtime {
 				address: `${management.listener.hostname}:${management.listener.port}`
 			});
 
+			this.boundMaterial = JSON.stringify(this.material());
 			return {
 				mode,
 				tenants: [...this.supervisors.keys()],
@@ -1090,19 +1273,14 @@ export class Runtime {
 	 * read as running and a resumed one would read as unchanged and never start.
 	 */
 	async stopTenant(tenant: string): Promise<void> {
-		const supervisor = this.supervisors.get(tenant);
-		if (supervisor !== undefined) {
-			supervisor.stop();
-			for (const listener of this.adapters.get(tenant) ?? []) await listener.stop(false);
-			this.adapters.delete(tenant);
-			this.supervisors.delete(tenant);
-		}
+		this.supervisors.get(tenant)?.stop();
+		this.supervisors.delete(tenant);
 		if (this.options.config.mode === 'isolated') {
 			await this.hypervisor().stop(this.ctx, tenant);
 			forgetGuest(this.ctx, this.options.config.state, tenant);
-			for (const listener of this.adapters.get(tenant) ?? []) await listener.stop(false);
-			this.adapters.delete(tenant);
 		}
+		for (const listener of this.adapters.get(tenant) ?? []) await listener.stop(false);
+		this.adapters.delete(tenant);
 		this.brought.delete(tenant);
 		this.ctx.files.remove(`${this.pathsFor(tenant).state}/${RUNTIME_DIGEST}`);
 	}

@@ -28,6 +28,8 @@ export interface BuiltProject {
 	vars: Record<string, string>;
 	/** files under `assets/`, relative to it; empty for a worker with none */
 	assets: string[];
+	/** D1 migration files, relative to `root` */
+	migrations: string[];
 	refused: BindingFinding[];
 	crons: string[];
 }
@@ -75,12 +77,43 @@ function filesUnder(ctx: Context, dir: string, prefix = ''): string[] {
 	});
 }
 
-/** what cloudflare would publish: `.assetsignore` applies and the control files never ship */
+/** read by the front door and never published, whatever the ignore file says */
+const CONTROL_FILES = ['_headers', '_redirects'];
+
+/** what cloudflare would take from the folder: what `.assetsignore` allows, and the control files */
 function published(ctx: Context, dir: string): string[] {
 	const ignore = `${dir}/.assetsignore`;
 	const own = ctx.files.exists(ignore) ? ctx.files.readText(ignore) : '';
-	const rules = compileIgnore(`${own}\n/.assetsignore\n/_headers\n/_redirects`);
-	return filesUnder(ctx, dir).filter((file) => !isIgnored(rules, file));
+	const rules = compileIgnore(`${own}\n/.assetsignore`);
+	const files = filesUnder(ctx, dir).filter(
+		(file) => !CONTROL_FILES.includes(file) && !isIgnored(rules, file)
+	);
+	return [...files, ...CONTROL_FILES.filter((file) => ctx.files.exists(`${dir}/${file}`))];
+}
+
+/** each D1 binding's `.sql` files, copied to `migrations/<binding>/` for the server to apply */
+function migrations(
+	ctx: Context,
+	manifest: Record<string, unknown>,
+	configDir: string,
+	dest: string
+): string[] {
+	const out: string[] = [];
+	const bound = manifest['d1_databases'];
+	for (const entry of Array.isArray(bound) ? (bound as Record<string, unknown>[]) : []) {
+		const binding = entry?.['binding'];
+		if (typeof binding !== 'string' || !/^\w+$/.test(binding)) continue;
+		const stated = entry['migrations_dir'];
+		const from = join(configDir, typeof stated === 'string' ? stated : 'migrations');
+		if (!ctx.files.isDirectory(from)) continue;
+		for (const file of ctx.files.readDir(from)) {
+			if (file.directory || !file.name.endsWith('.sql')) continue;
+			const rel = `migrations/${binding}/${file.name}`;
+			place(ctx, `${from}/${file.name}`, `${dest}/${rel}`);
+			out.push(rel);
+		}
+	}
+	return out;
 }
 
 function place(ctx: Context, from: string, to: string): void {
@@ -136,14 +169,13 @@ async function modules(
 
 	const local = `${source}/node_modules/.bin/wrangler`;
 	const wrangler = ctx.files.exists(local) ? local : 'wrangler';
-	const result = await ctx.runner.run(wrangler, [
-		'deploy',
-		'--dry-run',
-		'--outdir',
-		dest,
-		'--config',
-		config
-	]);
+	// wrangler runs a config's `build.command` in its own working directory, and a build that
+	// fetches a payload takes longer than the runner's default
+	const result = await ctx.runner.run(
+		wrangler,
+		['deploy', '--dry-run', '--outdir', dest, '--config', config],
+		{ cwd: source, timeoutMs: 600_000 }
+	);
 	if (result.code !== 0) {
 		throw invalid(
 			`could not build the worker with ${wrangler}: ${result.stderr.trim() || `exit ${result.code}`}. Install wrangler here, or add the site from a built worker`
@@ -211,5 +243,13 @@ export async function buildProject(
 		// an assets-only project has no script to name a binding, and the entry above reads ASSETS
 		...(main === null ? { assets: 'ASSETS', durableObjectClass: null, kv: [] } : {})
 	};
-	return { root: dest, worker, vars, assets, refused, crons: plan.crons };
+	return {
+		root: dest,
+		worker,
+		vars,
+		assets,
+		migrations: migrations(ctx, manifest, directoryOf(config), dest),
+		refused,
+		crons: plan.crons
+	};
 }

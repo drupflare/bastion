@@ -1,12 +1,14 @@
 import type { Context } from '../context';
+import type { FileHost } from '../host/files';
+import { siteSocket } from '../serve/sites';
 import { assetResponse } from './assets';
 import type { Route } from './router';
 
 export interface UpstreamPaths {
-	/** the unix socket a tenant's workerd listens on */
-	socketFor(tenant: string): string;
-	/** the folder of static files a tenant's site was placed with, answered before the worker */
-	assetsFor?(tenant: string): string;
+	/** the unix socket a tenant's workerd listens on for this site */
+	socketFor(tenant: string, site?: string): string;
+	/** the folder of static files a site was placed with, answered before the worker */
+	assetsFor?(tenant: string, site?: string): string;
 }
 
 /**
@@ -24,7 +26,7 @@ export interface UpstreamPaths {
 export function unixUpstream(ctx: Context, paths: UpstreamPaths) {
 	return async (route: Route, request: Request, client: string): Promise<Response> => {
 		void client;
-		const folder = paths.assetsFor?.(route.tenant);
+		const folder = paths.assetsFor?.(route.tenant, route.site);
 		if (folder !== undefined) {
 			const asset = assetResponse(ctx, folder, request);
 			if (asset !== null) return asset;
@@ -37,7 +39,7 @@ export function unixUpstream(ctx: Context, paths: UpstreamPaths) {
 			...(request.body === null ? {} : { body: request.body, duplex: 'half' }),
 			redirect: 'manual',
 			// bun reads this; under node the dispatcher is supplied by the caller's fetch seam
-			unix: paths.socketFor(route.tenant)
+			unix: paths.socketFor(route.tenant, route.site)
 		} as RequestInit);
 	};
 }
@@ -53,9 +55,17 @@ export const TENANT_SOCKET = 'http.sock';
  * `the site is not answering` for every request, with workerd running correctly the whole time.
  * Two names for one socket, neither of them wrong on its own.
  */
-export function socketPaths(state: string): UpstreamPaths {
+export function socketPaths(state: string, files?: FileHost): UpstreamPaths {
+	const tenantDir = (tenant: string) => `${state}/tenants/${tenant}`;
+	// a tenant's first site keeps the plain names; any other has its own, which the runtime made
+	const own = (path: string) => (files?.exists(path) === true ? path : null);
 	return {
-		socketFor: (tenant) => `${state}/tenants/${tenant}/${TENANT_SOCKET}`,
-		assetsFor: (tenant) => `${state}/tenants/${tenant}/assets`
+		socketFor: (tenant, site) =>
+			(site === undefined ? null : own(`${tenantDir(tenant)}/${siteSocket(site)}`)) ??
+			`${tenantDir(tenant)}/${TENANT_SOCKET}`,
+		assetsFor: (tenant, site) => {
+			const held = site === undefined ? null : own(`${tenantDir(tenant)}/sites/${site}`);
+			return `${held ?? tenantDir(tenant)}/assets`;
+		}
 	};
 }

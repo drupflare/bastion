@@ -60,7 +60,7 @@ describe('buildProject', () => {
 		expect(ctx.files.exists('/d/index.js.map')).toBe(false);
 	});
 
-	it('leaves out what .assetsignore hides, at any depth, and the control files', async () => {
+	it('leaves out what .assetsignore hides, at any depth, and keeps the control files', async () => {
 		const ctx = ctxWith({
 			...BUILT,
 			'/p/public/.assetsignore': '*.map\n/drupal/site.sqlite\n',
@@ -71,8 +71,33 @@ describe('buildProject', () => {
 		});
 		const built = (await buildProject(ctx, '/p', '/d'))!;
 
-		expect(built.assets.sort()).toEqual(['app.css', 'img/logo.svg']);
+		expect(built.assets.sort()).toEqual(['_headers', '_redirects', 'app.css', 'img/logo.svg']);
 		expect(ctx.files.exists('/d/assets/drupal/site.sqlite')).toBe(false);
+	});
+
+	it('carries every durable object class, the crons and each D1 binding migrations', async () => {
+		const ctx = ctxWith({
+			'/p/wrangler.jsonc': JSON.stringify({
+				main: 'index.js',
+				durable_objects: {
+					bindings: [
+						{ name: 'SITE', class_name: 'Site' },
+						{ name: 'LANES', class_name: 'Lane' }
+					]
+				},
+				d1_databases: [{ binding: 'DB', migrations_dir: 'sql' }, { binding: 'EMPTY' }],
+				triggers: { crons: ['0 3 * * *'] }
+			}),
+			'/p/index.js': 'export default {}',
+			'/p/sql/0001_first.sql': 'CREATE TABLE a (id);',
+			'/p/sql/README.md': 'no'
+		});
+		const built = (await buildProject(ctx, '/p', '/d'))!;
+
+		expect(built.worker.objects).toEqual([{ binding: 'LANES', className: 'Lane' }]);
+		expect(built.worker.crons).toEqual(['0 3 * * *']);
+		expect(built.migrations).toEqual(['migrations/DB/0001_first.sql']);
+		expect(ctx.files.exists('/d/migrations/DB/0001_first.sql')).toBe(true);
 	});
 
 	it('gives an assets-only project an entry that serves them', async () => {
@@ -110,6 +135,8 @@ describe('buildProject', () => {
 
 		expect(built.worker.main).toBe('site.js');
 		expect(built.worker.durableObjectClass).toBeNull();
+		// a config's own build command runs where the project is
+		expect(runner.calls[0]?.options.cwd).toBe('/p');
 	});
 
 	it('says what to install when the build cannot run', async () => {

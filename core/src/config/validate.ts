@@ -1,5 +1,6 @@
 import { WRAPPED_SLOTS } from '../capnp/plan';
 import { checkHeaderPolicy, type HeaderPolicy } from '../front/headers';
+import { parseCron } from '../serve/cron';
 import {
 	DEFAULT_CAPABILITIES,
 	LIMIT_FLOORS,
@@ -505,12 +506,32 @@ function validateSiteWorker(value: unknown, path: string, problems: Problem[]): 
 			message: 'must name the exported class, or be null for a worker with no object'
 		});
 	}
-	for (const key of ['kv', 'r2', 'queues', 'compatibilityFlags']) {
+	for (const key of ['kv', 'r2', 'queues', 'compatibilityFlags', 'crons']) {
 		const given = worker[key];
 		if (given === undefined) continue;
 		if (!Array.isArray(given) || given.some((entry) => typeof entry !== 'string')) {
 			problems.push({ path: `${path}.${key}`, message: 'must be a list of names' });
 		}
+	}
+	for (const expression of Array.isArray(worker.crons) ? worker.crons : []) {
+		if (typeof expression !== 'string') continue;
+		try {
+			parseCron(expression);
+		} catch (error) {
+			problems.push({ path: `${path}.crons`, message: (error as Error).message });
+		}
+	}
+	const objects = worker.objects ?? [];
+	if (
+		!Array.isArray(objects) ||
+		objects.some(
+			(entry) => typeof entry?.binding !== 'string' || typeof entry?.className !== 'string'
+		)
+	) {
+		problems.push({
+			path: `${path}.objects`,
+			message: 'each entry names a binding and a class'
+		});
 	}
 
 	const resolved = resolveSiteWorker(worker as SiteWorkerConfig);
