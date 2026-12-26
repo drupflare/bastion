@@ -41,13 +41,15 @@ export function cgroupWrites(
 	const files: Record<string, string> = {
 		'cpu.max': cpuMax(limits.cpu),
 		'memory.max': limits.memory === undefined ? 'max' : String(limits.memory),
+		// no soft limit: a workerd heap cannot be reclaimed, so one below `memory.max` stalls the
+		// tenant short of the hard wall and nothing ever kills it
+		'memory.high': 'max',
 		'pids.max': limits.pids === undefined ? 'max' : String(limits.pids),
 		'memory.oom.group': '1'
 	};
 	if (limits.memory !== undefined) {
-		// reclaim before the hard wall rather than at it, so a spike sheds page cache instead of
-		// taking the tenant with it
-		files['memory.high'] = String(Math.floor(limits.memory * 0.9));
+		// a tenant that swaps holds more than its limit, out of the host's disk
+		files['memory.swap.max'] = '0';
 	}
 	return { path: cgroupPath(tenant, root), files };
 }
@@ -91,6 +93,8 @@ export function applyCgroup(
 	delegate(ctx, root);
 	ctx.files.mkdirp(writes.path);
 	for (const [name, value] of Object.entries(writes.files)) {
+		// the swap file is absent where the kernel does no swap accounting
+		if (name === 'memory.swap.max' && !ctx.files.exists(`${writes.path}/${name}`)) continue;
 		ctx.files.writeText(`${writes.path}/${name}`, value);
 	}
 	return writes;

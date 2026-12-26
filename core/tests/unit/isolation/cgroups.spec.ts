@@ -38,17 +38,19 @@ describe('cgroupWrites', () => {
 		expect(cgroupWrites('acme').files['memory.oom.group']).toBe('1');
 	});
 
-	it('sets a reclaim point below the hard wall', () => {
+	// a soft limit at 90% with swap on left a tenant over its limit, throttled and never killed
+	it('bounds memory with the hard limit alone and gives a bounded tenant no swap', () => {
 		const writes = cgroupWrites('acme', { memory: 1000 });
-		expect(writes.files['memory.high']).toBe('900');
+		expect(writes.files['memory.high']).toBe('max');
 		expect(writes.files['memory.max']).toBe('1000');
+		expect(writes.files['memory.swap.max']).toBe('0');
 	});
 
 	it('leaves an unset limit unlimited rather than defaulting to a number', () => {
 		const writes = cgroupWrites('acme');
 		expect(writes.files['memory.max']).toBe('max');
 		expect(writes.files['pids.max']).toBe('max');
-		expect(writes.files['memory.high']).toBeUndefined();
+		expect(writes.files['memory.swap.max']).toBeUndefined();
 	});
 });
 
